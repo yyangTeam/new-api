@@ -1109,8 +1109,7 @@ func TestGeminiChatHandler_GeminiFormatPassthrough(t *testing.T) {
 // ---------------------------------------------------------------------------
 // relay-gemini.go: pure helpers
 //
-// geminiResponseUsageText and geminiResponseInlineImageCount are pure
-// transforms exercised here in isolation.
+// geminiResponseUsageText is a pure transform exercised here in isolation.
 // ---------------------------------------------------------------------------
 
 func TestGeminiResponseUsageText_NilSafeAndConcatenates(t *testing.T) {
@@ -1144,28 +1143,6 @@ func TestGeminiResponseUsageText_NilSafeAndConcatenates(t *testing.T) {
 	})
 }
 
-func TestGeminiResponseInlineImageCount(t *testing.T) {
-	t.Run("nil response returns 0", func(t *testing.T) {
-		assert.Equal(t, 0, geminiResponseInlineImageCount(nil))
-	})
-	t.Run("counts only inline data with mime", func(t *testing.T) {
-		r := &dto.GeminiChatResponse{
-			Candidates: []dto.GeminiChatCandidate{
-				{Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{
-					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: "x"}},
-					{Text: "skip"},
-					{InlineData: &dto.GeminiInlineData{MimeType: "", Data: "y"}}, // no mime -> not counted
-					{InlineData: &dto.GeminiInlineData{MimeType: "image/jpeg", Data: "z"}},
-				}}},
-				{Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{
-					{InlineData: &dto.GeminiInlineData{MimeType: "image/webp", Data: "w"}},
-				}}},
-			},
-		}
-		assert.Equal(t, 3, geminiResponseInlineImageCount(r))
-	})
-}
-
 // ---------------------------------------------------------------------------
 // relay-gemini.go: attachEstimatedGeminiBillingUsage / patchGeminiZeroCompletionUsage
 //
@@ -1190,18 +1167,18 @@ func TestPatchGeminiZeroCompletionUsage_NilAndPositiveSafe(t *testing.T) {
 
 	t.Run("nil usage is a no-op", func(t *testing.T) {
 		require.NotPanics(t, func() {
-			patchGeminiZeroCompletionUsage(c, info, nil, "some text", 1)
+			patchGeminiZeroCompletionUsage(c, info, nil, "some text", geminiInlineOutput{images: 1})
 		})
 	})
 	t.Run("positive completion tokens is a no-op", func(t *testing.T) {
 		usage := &dto.Usage{PromptTokens: 5, CompletionTokens: 9, TotalTokens: 14}
-		patchGeminiZeroCompletionUsage(c, info, usage, "text", 2)
+		patchGeminiZeroCompletionUsage(c, info, usage, "text", geminiInlineOutput{images: 2})
 		assert.Equal(t, 9, usage.CompletionTokens)
 		assert.Equal(t, 14, usage.TotalTokens)
 	})
 	t.Run("empty text and zero images is a no-op", func(t *testing.T) {
 		usage := &dto.Usage{PromptTokens: 5, CompletionTokens: 0, TotalTokens: 5}
-		patchGeminiZeroCompletionUsage(c, info, usage, "", 0)
+		patchGeminiZeroCompletionUsage(c, info, usage, "", geminiInlineOutput{})
 		assert.Equal(t, 0, usage.CompletionTokens)
 	})
 }
@@ -1215,7 +1192,7 @@ func TestPatchGeminiZeroCompletionUsage_ImageOnlyEstimate(t *testing.T) {
 	info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"}
 
 	usage := &dto.Usage{PromptTokens: 10, CompletionTokens: 0, TotalTokens: 10}
-	patchGeminiZeroCompletionUsage(c, info, usage, "", 3)
+	patchGeminiZeroCompletionUsage(c, info, usage, "", geminiInlineOutput{images: 3})
 	// text empty + 3 images: ResponseText2Usage yields 0 completion, then the
 	// image fallback kicks in (3 * 1400).
 	assert.Equal(t, 3*1400, usage.CompletionTokens)
