@@ -34,8 +34,12 @@ describe('system-settings API functions', () => {
       const mockData = { success: true, message: '', data: [{ key: 'k', value: 'v' }] }
       mockApi.get.mockResolvedValue({ data: mockData })
 
-      const result = await getSystemOptions()
-      expect(mockApi.get).toHaveBeenCalledWith('/api/option/')
+      const { signal } = new AbortController()
+      const result = await getSystemOptions(signal)
+      expect(mockApi.get).toHaveBeenCalledWith('/api/option/', {
+        signal,
+        disableDuplicate: true,
+      })
       expect(result).toEqual(mockData)
     })
   })
