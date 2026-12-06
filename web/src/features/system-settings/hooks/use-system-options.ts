@@ -25,7 +25,8 @@ import { getSystemOptions } from '../api'
 export function useSystemOptions(enabled = true) {
   return useQuery({
     queryKey: ['system-options'],
-    queryFn: async () => requireServerSuccess(await getSystemOptions()),
+    queryFn: async ({ signal }) =>
+      requireServerSuccess(await getSystemOptions(signal)),
     staleTime: 5 * 60 * 1000,
     enabled,
   })
