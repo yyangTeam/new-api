@@ -1770,6 +1770,36 @@ func TestSearchUserTokens_ExactMatch(t *testing.T) {
 	assert.Equal(t, "alpha-token", tokens[0].Name)
 }
 
+func TestSearchUserTokens_RestoredOwnerFuzzySearch(t *testing.T) {
+	db := SetupIntegrationTestDB(t)
+	settings := operation_setting.GetTokenSetting()
+	originalLimit := settings.MaxUserTokens
+	settings.MaxUserTokens = 1
+	t.Cleanup(func() { settings.MaxUserTokens = originalLimit })
+	user := SeedTestUser(t, db, "restored-search", "pass12345", common.RoleCommonUser)
+	require.NoError(t, db.Model(user).Update("relay_token_epoch", 1).Error)
+	old := SeedTestToken(t, db, user.Id, "search-old", "restored-search-old-key")
+	current := &Token{UserId: user.Id, Name: "search-new", Key: "restored-search-new-key", RelayTokenEpoch: 1}
+	require.NoError(t, db.Create(current).Error)
+
+	tokens, total, err := SearchUserTokens(user.Id, "search%", "", 0, 10)
+	require.NoError(t, err, "retired keys must not block searching the current generation")
+	assert.Equal(t, int64(1), total)
+	require.Len(t, tokens, 1)
+	assert.Equal(t, current.Id, tokens[0].Id)
+
+	tokens, total, err = SearchUserTokens(user.Id, old.Name, "", 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), total)
+	require.Len(t, tokens, 1)
+	assert.Equal(t, old.Id, tokens[0].Id, "historical keys remain available to exact searches")
+
+	other := &Token{UserId: user.Id, Name: "search-other", Key: "restored-search-other-key", RelayTokenEpoch: 1}
+	require.NoError(t, db.Create(other).Error)
+	_, _, err = SearchUserTokens(user.Id, "search%", "", 0, 10)
+	assert.Error(t, err, "current-generation fuzzy search keeps the workload bound")
+}
+
 // A non-positive sync frequency disables the periodic sync loops. Without the
 // guard they spin with time.Sleep(0); on regression these calls hang until
 // the go test timeout (or panic on the nil test DB), which fails the test.
