@@ -139,6 +139,9 @@ const (
 	MsgEmailVerificationCode     = "email.verification.code"
 	MsgEmailVerificationValidity = "email.verification.validity"
 
+	MsgEmailDeletedAccountReleaseSubject = "email.deleted_account_release.subject"
+	MsgEmailDeletedAccountReleaseAdvice  = "email.deleted_account_release.advice"
+
 	MsgEmailPasswordResetSubject      = "email.password_reset.subject"
 	MsgEmailPasswordResetGreeting     = "email.password_reset.greeting"
 	MsgEmailPasswordResetLink         = "email.password_reset.link"

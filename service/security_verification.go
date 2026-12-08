@@ -45,6 +45,8 @@ const (
 	VerificationScopeAdminUserPasskeyReset = "admin.user.passkey.reset"
 	VerificationScopeAdminUserTwoFADisable = "admin.user.2fa.disable"
 	VerificationScopeAdminUserBindingClear = "admin.user.binding.clear"
+	VerificationScopeDeletedUserRestore    = "admin.user.deleted.restore"
+	VerificationScopeDeletedUserEmail      = "admin.user.deleted.release_email"
 	verificationScopeAdminUserPrefix       = "admin.user."
 )
 
@@ -84,6 +86,13 @@ type AccountUnbindingContext struct {
 
 type AdminUserContext struct {
 	UserID int `json:"user_id"`
+}
+
+type DeletedUserContext struct {
+	UserID          int    `json:"user_id"`
+	DeletionVersion string `json:"deletion_version"`
+	Ticket          string `json:"ticket"`
+	CaseID          string `json:"case_id"`
 }
 
 type AdminUserManageContext struct {
@@ -201,6 +210,17 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 	case VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete, VerificationScopeAdminUserPasskeyReset, VerificationScopeAdminUserTwoFADisable:
 		var context AdminUserContext
 		if len(fields) != 1 || common.Unmarshal(fields["user_id"], &context.UserID) != nil || context.UserID <= 0 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
+	case VerificationScopeDeletedUserRestore, VerificationScopeDeletedUserEmail:
+		var context DeletedUserContext
+		if len(fields) != 4 || common.Unmarshal(operation.Context, &context) != nil || context.UserID <= 0 || !model.ValidDeletedAccountTicket(context.Ticket) {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		_, versionOK := model.ParseDeletedAccountCoordinate(context.DeletionVersion)
+		_, caseOK := model.ParseDeletedAccountCoordinate(context.CaseID)
+		if !versionOK || !caseOK {
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
 		normalized = context
@@ -330,7 +350,8 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 		VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 		VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
-		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
+		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear,
+		VerificationScopeDeletedUserRestore, VerificationScopeDeletedUserEmail:
 		if scope == VerificationScopeAccountDelete && state.Role == common.RoleRootUser {
 			return nil, ErrVerificationForbidden
 		}
@@ -381,6 +402,11 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 	if strings.HasPrefix(scope, verificationScopeAdminUserPrefix) && state.Role < common.RoleAdminUser {
 		return nil, ErrVerificationForbidden
 	}
+	if scope == VerificationScopeDeletedUserRestore || scope == VerificationScopeDeletedUserEmail {
+		if _, pat := model.ParseAccessTokenSessionID(identity.SessionID); pat || !model.DeletedAccountRecoveryEnabled() {
+			return nil, ErrVerificationForbidden
+		}
+	}
 	if err := requireAccessTokenVerificationScope(identity, scope); err != nil {
 		return nil, err
 	}
@@ -395,7 +421,8 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 			case VerificationScopeAccountBind, VerificationScopeAccountUnbind, VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 				VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 				VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
-				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
+				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear,
+				VerificationScopeDeletedUserRestore, VerificationScopeDeletedUserEmail:
 				methods[i].Available, methods[i].Reason = false, "Password authentication is disabled."
 			}
 		}

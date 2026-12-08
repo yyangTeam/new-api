@@ -18,7 +18,45 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
+import {
+  deletedAccountActionSchema,
+  type DeletedAccountAction,
+} from '@/features/auth/deleted-account/types'
 import type { AdminPermissionMatrix } from '@/lib/admin-permissions'
+
+export const deletedAccountActionsSchema = z.array(deletedAccountActionSchema)
+
+export const deletedAccountTicketSchema = z.object({
+  ticket: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+})
+
+const deletedAccountCoordinateSchema = z
+  .string()
+  .regex(/^[1-9][0-9]{0,18}$/)
+  .refine((value) => value.length < 19 || value <= '9223372036854775807')
+
+export const deletedAccountCasesSchema = z.object({
+  deletion_version: deletedAccountCoordinateSchema,
+  cases: z.array(
+    deletedAccountTicketSchema.extend({
+      id: deletedAccountCoordinateSchema,
+      action: deletedAccountActionSchema,
+      confirmed: z.boolean(),
+      expires_at: z.number().int().positive(),
+    })
+  ),
+})
+
+export type DeletedAccountCases = z.infer<typeof deletedAccountCasesSchema>
+export type DeletedAccountCase = DeletedAccountCases['cases'][number]
+export type OpenDeletedAccountCase = {
+  action: DeletedAccountAction
+  deletion_version: string
+  ticket: string
+}
+export type CompleteDeletedAccountCase = OpenDeletedAccountCase & {
+  case_id: string
+}
 
 // ============================================================================
 // User Schema & Types
@@ -58,6 +96,7 @@ export const userSchema = z.object({
   updated_at: z.number().optional(),
   last_login_at: z.number().optional(),
   DeletedAt: z.any().nullable().optional(),
+  deleted_account_actions: deletedAccountActionsSchema.optional(),
   remark: z.string().optional(),
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
