@@ -16,12 +16,21 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import {
+  autoUpdate,
+  computePosition,
+  flip,
+  offset,
+  shift,
+  size,
+} from '@floating-ui/dom'
 import { Check, ChevronsUpDown } from 'lucide-react'
 import * as React from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 
 import { Input } from '@/components/ui/input'
+import { usePortalContainer } from '@/components/ui/portal-container'
 import { cn } from '@/lib/utils'
 
 export type ComboboxInputOption = {
@@ -77,15 +86,9 @@ export function ComboboxInput({
   const inputRef = React.useRef<HTMLInputElement>(null)
   const listRef = React.useRef<HTMLUListElement>(null)
   const dropdownRef = React.useRef<HTMLDivElement>(null)
-  // The dropdown is portaled so scrolling ancestors cannot clip it. It goes
-  // into the enclosing dialog when there is one, which keeps a modal parent
-  // from treating option clicks as outside presses.
-  const [dropdown, setDropdown] = React.useState<{
-    container: HTMLElement
-    top: number
-    left: number
-    width: number
-  } | null>(null)
+  const portalContainer = usePortalContainer()
+  const [dropdownContainer, setDropdownContainer] =
+    React.useState<HTMLElement | null>(null)
   const pointerFocusRef = React.useRef(false)
   const selectedOption = React.useMemo(
     () => options.find((option) => option.value === value),
@@ -126,34 +129,6 @@ export function ComboboxInput({
 
     document.addEventListener('mousedown', handleClickOutside)
     return () => document.removeEventListener('mousedown', handleClickOutside)
-  }, [open])
-
-  // Position the portaled dropdown under the input and follow scroll/resize.
-  React.useEffect(() => {
-    if (!open) {
-      setDropdown(null)
-      return
-    }
-    const input = inputRef.current
-    if (!input) return
-    const container =
-      input.closest<HTMLElement>('[role="dialog"]') ?? document.body
-    const measure = () => {
-      const rect = input.getBoundingClientRect()
-      setDropdown({
-        container,
-        top: rect.bottom + 4,
-        left: rect.left,
-        width: rect.width,
-      })
-    }
-    measure()
-    window.addEventListener('scroll', measure, true)
-    window.addEventListener('resize', measure)
-    return () => {
-      window.removeEventListener('scroll', measure, true)
-      window.removeEventListener('resize', measure)
-    }
   }, [open])
 
   const handleSelect = (selectedValue: string) => {
@@ -220,7 +195,73 @@ export function ComboboxInput({
   const showDropdown =
     open &&
     !disabled &&
-    (filteredOptions.length > 0 || (allowCustomValue && searchValue.trim()))
+    (filteredOptions.length > 0 || (allowCustomValue && !!searchValue.trim()))
+  const strategy =
+    dropdownContainer &&
+    dropdownContainer !== dropdownContainer.ownerDocument.body
+      ? 'absolute'
+      : 'fixed'
+
+  React.useLayoutEffect(() => {
+    const input = inputRef.current
+    // Escape the input's scroll pane, but stay inside the active modal so its
+    // focus and outside-press handling don't block option selection.
+    setDropdownContainer(
+      showDropdown && input
+        ? (input.closest<HTMLElement>('[role="dialog"]') ??
+            portalContainer?.current ??
+            input.ownerDocument.body)
+        : null
+    )
+  }, [showDropdown, portalContainer])
+
+  React.useLayoutEffect(() => {
+    const input = inputRef.current
+    const popup = dropdownRef.current
+    if (!showDropdown || !input || !popup || !dropdownContainer) return
+
+    popup.style.visibility = 'hidden'
+    let revision = 0
+    const cleanup = autoUpdate(
+      input,
+      popup,
+      () => {
+        const currentRevision = ++revision
+        // Let flip measure the list without the previous viewport's height cap.
+        popup.style.maxHeight = ''
+        void computePosition(input, popup, {
+          strategy,
+          placement: 'bottom-start',
+          middleware: [
+            offset(4),
+            flip({ crossAxis: false }),
+            shift(),
+            size({
+              apply({ availableHeight, availableWidth, rects }) {
+                if (currentRevision !== revision) return
+                popup.style.maxHeight = `${Math.max(0, availableHeight)}px`
+                popup.style.width = `${Math.max(0, Math.min(rects.reference.width, availableWidth))}px`
+              },
+            }),
+          ],
+        }).then(({ x, y }) => {
+          if (currentRevision !== revision) return
+          popup.style.left = `${x}px`
+          popup.style.top = `${y}px`
+          popup.style.visibility = ''
+        })
+      },
+      {
+        animationFrame: dropdownContainer.matches(
+          '[data-slot="drawer-content"]'
+        ),
+      }
+    )
+    return () => {
+      revision++
+      cleanup()
+    }
+  }, [showDropdown, dropdownContainer, strategy])
 
   return (
     <div ref={containerRef} className='relative'>
@@ -285,18 +326,18 @@ export function ComboboxInput({
       <ChevronsUpDown className='pointer-events-none absolute top-1/2 right-3 size-4 shrink-0 -translate-y-1/2 opacity-50' />
 
       {showDropdown &&
-        dropdown &&
+        dropdownContainer &&
         createPortal(
           <div
             ref={dropdownRef}
             style={{
-              position: 'fixed',
-              top: dropdown.top,
-              left: dropdown.left,
-              width: dropdown.width,
+              position: strategy,
+              top: 0,
+              left: 0,
+              width: 'max-content',
             }}
             className={cn(
-              'bg-popover text-popover-foreground z-100 rounded-md border shadow-md',
+              'bg-popover text-popover-foreground z-100 flex flex-col overflow-hidden rounded-md border shadow-md',
               popupClassName
             )}
           >
@@ -305,7 +346,7 @@ export function ComboboxInput({
                 ref={listRef}
                 id={listId}
                 role='listbox'
-                className='max-h-[200px] overflow-y-auto p-1'
+                className='max-h-[200px] min-h-0 overflow-y-auto overscroll-contain p-1'
               >
                 {filteredOptions.map((option, index) => (
                   <li
@@ -338,7 +379,7 @@ export function ComboboxInput({
                 ))}
               </ul>
             ) : (
-              <div className='px-2 py-6 text-center text-sm'>
+              <div className='min-h-0 overflow-y-auto overscroll-contain px-2 py-6 text-center text-sm'>
                 {t(emptyText)}
                 {allowCustomValue && searchValue.trim() && (
                   <div className='text-muted-foreground mt-1 text-xs'>
@@ -350,7 +391,7 @@ export function ComboboxInput({
               </div>
             )}
           </div>,
-          dropdown.container
+          dropdownContainer
         )}
     </div>
   )
