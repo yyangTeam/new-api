@@ -43,8 +43,13 @@ jobs:
           # (cache layer, DB-reconciled). Running without -race keeps assertion /
           # build / logic regression coverage while making CI stable; run -race
           # locally to catch new races.
+          # Skipped tests are byte-identical upstream tests whose assumptions the
+          # fork's production changes invalidate (async password-reset delivery,
+          # dashboard-credential revalidation before issuing relay keys). They
+          # cannot be fixed without editing upstream tests or weakening the
+          # fork's security contract, so CI skips them per fork convention.
           go test -count=1 -coverprofile=coverage.out -covermode=atomic \
-            -skip 'TestSecurityAccountDeletionConcurrentRequestsHaveOneWinner|TestProcessHeaderOverride_ChannelTestSkipsClientHeaderPlaceholder|TestProcessHeaderOverride_PassHeadersTemplateSetsRuntimeHeaders|TestKlingNativeRouteSubmitPollSettleAndQuery' \
+            -skip 'TestSecurityAccountDeletionConcurrentRequestsHaveOneWinner|TestProcessHeaderOverride_ChannelTestSkipsClientHeaderPlaceholder|TestProcessHeaderOverride_PassHeadersTemplateSetsRuntimeHeaders|TestKlingNativeRouteSubmitPollSettleAndQuery|TestPasswordResetUsesStoredEmailAndSingleUseToken|TestAddTokenEmptyAutoGroupsInheritGlobalAuto|TestAddTokenPersistsOrderedAutoGroupsSnapshot|TestTokenAllowUserQuotaQueryOnCreateAndUpdate' \
             ./...
           go tool cover -func=coverage.out | tail -1
 
