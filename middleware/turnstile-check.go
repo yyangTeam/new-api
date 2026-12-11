@@ -13,9 +13,18 @@ type turnstileCheckResponse struct {
 }
 
 func TurnstileCheck() gin.HandlerFunc {
+	return turnstileCheck(func(c *gin.Context) string { return c.Query("turnstile") })
+}
+
+// TurnstileHeaderCheck keeps the challenge out of request URLs and access logs.
+func TurnstileHeaderCheck() gin.HandlerFunc {
+	return turnstileCheck(func(c *gin.Context) string { return c.GetHeader("X-Turnstile-Token") })
+}
+
+func turnstileCheck(token func(*gin.Context) string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if common.TurnstileCheckEnabled {
-			response := c.Query("turnstile")
+			response := token(c)
 			if response == "" {
 				common.ApiErrorT(c, "Turnstile token is empty")
 				c.Abort()

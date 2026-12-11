@@ -8,9 +8,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -21,11 +24,264 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
+	"github.com/pquerna/otp/totp"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func TestDeletedAccountReviewPreservesAccountBoundaries(t *testing.T) {
+	for _, action := range []model.DeletedAccountAction{model.DeletedAccountRestore, model.DeletedAccountReleaseEmail} {
+		t.Run(string(action), func(t *testing.T) {
+			t.Setenv("DELETED_ACCOUNT_RECOVERY_ENABLED", "true")
+			previous := common.PasswordLoginEnabled
+			common.PasswordLoginEnabled = true
+			t.Cleanup(func() { common.PasswordLoginEnabled = previous })
+			user, identity := setupSecurityEnrollmentTest(t)
+			// Initialize production identifier quoting without changing the audit fixture.
+			t.Setenv("LOG_SQL_DSN", "")
+			logDB := model.LOG_DB
+			require.NoError(t, model.InitLogDB())
+			model.LOG_DB = logDB
+			for range 2 {
+				require.NoError(t, model.DB.AutoMigrate(&model.DeletedAccountCase{}, &model.Token{}))
+			}
+			const email = "Original@example.com"
+			const legacy = "lifecycle-dashboard-credential01"
+			require.NoError(t, model.DB.Model(user).Updates(map[string]any{
+				"email": email, "github_id": "original-binding", "access_token": legacy,
+			}).Error)
+			_, pat := createScopedAccessToken(t, user.Id, 0, "profile:read")
+			oldKey := &model.Token{UserId: user.Id, Name: "lifecycle-history", Key: "originalLifecycleTestKey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}
+			require.NoError(t, oldKey.IssueForDashboard(identity, ""))
+			relayRouter := gin.New()
+			accepted := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+			relayRouter.GET("/relay", middleware.TokenAuth(), accepted)
+			relayRouter.GET("/read-only", middleware.TokenAuthReadOnly(), accepted)
+			checkRelayAccess := func(key string, expected int) {
+				for _, path := range []string{"/relay", "/read-only"} {
+					req := httptest.NewRequest(http.MethodGet, path, nil)
+					req.Header.Set("Authorization", "Bearer sk-"+key)
+					response := httptest.NewRecorder()
+					relayRouter.ServeHTTP(response, req)
+					assert.Equal(t, expected, response.Code, "%s: %s", path, response.Body.String())
+				}
+			}
+			checkRelayAccess(oldKey.Key, http.StatusNoContent)
+			reset, _, err := model.CreatePasswordResetFlow(email, time.Now().Add(time.Minute))
+			require.NoError(t, err)
+			admin := &model.User{Username: "lifecycle-admin", AffCode: "lifecycle-admin", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Password: user.Password}
+			require.NoError(t, model.DB.Create(admin).Error)
+			bundle, err := service.CreateLoginSession(admin.Id, "password", "127.0.0.1", "lifecycle-test")
+			require.NoError(t, err)
+			operator, err := service.ParseAccessToken(bundle.AccessToken)
+			require.NoError(t, err)
+			request := func(handler gin.HandlerFunc, body, proof string, actor service.AuthIdentity) *httptest.ResponseRecorder {
+				return securityEnrollmentRequest("POST", "/api/user/deleted-account", body, proof, actor, withAccessTokenID(handler, user.Id))
+			}
+			var stored model.User
+			deleteProof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAccountDelete}, service.VerificationMethodPassword)
+			response := securityEnrollmentRequest("DELETE", "/api/user/self", "", deleteProof, identity, DeleteSelf)
+			require.Contains(t, response.Body.String(), `"success":true`)
+			require.NoError(t, model.DB.Unscoped().First(&stored, user.Id).Error)
+			require.True(t, stored.DeletedAt.Valid)
+			version := strconv.FormatInt(stored.SelfDeletionVersion, 10)
+			available, err := model.IsEmailAvailable(email, 0)
+			require.NoError(t, err)
+			require.False(t, available)
+			openBody := fmt.Sprintf(`{"action":%q,"deletion_version":%q,"ticket":"support-42"}`, action, version)
+			assert.Equal(t, http.StatusBadRequest, request(OpenDeletedAccountCase, openBody, "", identity).Code)
+			response = request(OpenDeletedAccountCase, openBody, "", operator)
+			var invitation struct {
+				Success bool `json:"success"`
+				Data    struct {
+					Token string `json:"token"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &invitation))
+			require.True(t, invitation.Success, response.Body.String())
+			require.NotEmpty(t, invitation.Data.Token)
+			assert.Contains(t, response.Header().Get("Cache-Control"), "no-store")
+			var review model.DeletedAccountCase
+			require.NoError(t, model.DB.Where("user_id = ?", user.Id).First(&review).Error)
+			claimBody := fmt.Sprintf(`{"action":%q,"token":%q,"password":"enrollment-password","consent":true}`, action, invitation.Data.Token)
+			assert.Equal(t, http.StatusBadRequest, request(ConfirmDeletedAccount, strings.Replace(claimBody, `"consent":true`, `"consent":false`, 1), "", service.AuthIdentity{}).Code)
+			assert.Equal(t, http.StatusBadRequest, request(ConfirmDeletedAccount, strings.Replace(claimBody, "enrollment-password", "wrong-password", 1), "", service.AuthIdentity{}).Code)
+			var emailedCode string
+			if action == model.DeletedAccountReleaseEmail {
+				configureEmailDelivery(t, map[string]string{"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.com"})
+				http.DefaultTransport = emailHTTPTransport(func(r *http.Request) (*http.Response, error) {
+					var mail struct {
+						To   []string `json:"to"`
+						HTML string   `json:"html"`
+					}
+					require.NoError(t, common.DecodeJson(r.Body, &mail))
+					assert.Equal(t, []string{email}, mail.To)
+					match := regexp.MustCompile(`<strong>([A-Za-z0-9_-]{43})</strong>`).FindStringSubmatch(mail.HTML)
+					require.Len(t, match, 2)
+					emailedCode = match[1]
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"mail-test"}`)), Header: make(http.Header)}, nil
+				})
+			}
+			response = request(ConfirmDeletedAccount, claimBody, "", service.AuthIdentity{})
+			require.Contains(t, response.Body.String(), `"success":true`)
+			assert.Empty(t, response.Header().Get("Set-Cookie"))
+			assert.Equal(t, http.StatusBadRequest, request(ConfirmDeletedAccount, claimBody, "", service.AuthIdentity{}).Code)
+			caseID := strconv.FormatInt(review.ID, 10)
+			completeBody := fmt.Sprintf(`{"action":%q,"deletion_version":%q,"ticket":"support-42","case_id":%q}`, action, version, caseID)
+			proofFor := func(scope, ticket string) string {
+				ctx, err := common.Marshal(service.DeletedUserContext{UserID: user.Id, DeletionVersion: version, Ticket: ticket, CaseID: caseID})
+				require.NoError(t, err)
+				return issueSecurityEnrollmentProof(t, operator, service.VerificationOperation{Scope: scope, Context: ctx}, service.VerificationMethodPassword)
+			}
+			scope := "admin.user.deleted." + string(action)
+			assert.Equal(t, http.StatusForbidden, request(CompleteDeletedAccountCase, completeBody, proofFor(scope, "other-ticket"), operator).Code)
+			if action == model.DeletedAccountReleaseEmail {
+				require.NotEmpty(t, emailedCode)
+				assert.NotContains(t, response.Body.String(), emailedCode)
+				assert.Equal(t, http.StatusBadRequest, request(CompleteDeletedAccountCase, completeBody, proofFor(scope, "support-42"), operator).Code)
+				emailBody := fmt.Sprintf(`{"token":%q}`, emailedCode)
+				require.Contains(t, request(ConfirmDeletedAccountEmail, emailBody, "", service.AuthIdentity{}).Body.String(), `"success":true`)
+				assert.Equal(t, http.StatusBadRequest, request(ConfirmDeletedAccountEmail, emailBody, "", service.AuthIdentity{}).Code)
+			}
+			proof := proofFor(scope, "support-42")
+			response = request(CompleteDeletedAccountCase, completeBody, proof, operator)
+			require.Contains(t, response.Body.String(), `"success":true`)
+			assert.Equal(t, http.StatusForbidden, request(CompleteDeletedAccountCase, completeBody, proof, operator).Code)
+			stored = model.User{}
+			require.NoError(t, model.DB.Unscoped().First(&stored, user.Id).Error)
+			assert.Equal(t, user.Username, stored.Username)
+			assert.Equal(t, "original-binding", stored.GitHubId)
+			assert.Equal(t, user.Password, stored.Password)
+			assert.Empty(t, stored.DeletedAccountActions())
+			assert.Error(t, oldKey.IssueForDashboard(identity, ""))
+			_, _, err = service.ValidateLoginSession(identity)
+			assert.Error(t, err)
+			checkRelayAccess(oldKey.Key, http.StatusUnauthorized)
+			_, err = model.RedeemPasswordResetFlow(email, reset, "new-password")
+			assert.Error(t, err)
+			legacyOwner, err := model.ValidateAccessToken(legacy)
+			require.NoError(t, err)
+			assert.Nil(t, legacyOwner)
+			var count int64
+			require.NoError(t, model.DB.Model(&model.UserAccessToken{}).Where("id = ?", pat.Id).Count(&count).Error)
+			assert.Zero(t, count)
+			require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", oldKey.Id).Count(&count).Error)
+			assert.EqualValues(t, 1, count)
+			if action == model.DeletedAccountRestore {
+				assert.False(t, stored.DeletedAt.Valid)
+				assert.Equal(t, email, stored.Email)
+				bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "restored")
+				require.NoError(t, err)
+				fresh, err := service.ParseAccessToken(bundle.AccessToken)
+				require.NoError(t, err)
+				newKey := &model.Token{UserId: user.Id, Name: "lifecycle-current", Key: "freshLifecycleTestKey", ExpiredTime: -1, UnlimitedQuota: true}
+				require.NoError(t, newKey.IssueForDashboard(fresh, ""))
+				checkRelayAccess(newKey.Key, http.StatusNoContent)
+				found, total, err := model.SearchUserTokens(user.Id, "lifecycle%", "", 0, 10)
+				require.NoError(t, err)
+				assert.EqualValues(t, 1, total, "fuzzy counts exclude retired generations")
+				require.Len(t, found, 1)
+				assert.Equal(t, newKey.Id, found[0].Id)
+				found, total, err = model.SearchUserTokens(user.Id, "lifecycle-history", "", 0, 10)
+				require.NoError(t, err)
+				assert.EqualValues(t, 1, total, "exact search retains historical tokens")
+				require.Len(t, found, 1)
+				assert.Equal(t, oldKey.Id, found[0].Id)
+			} else {
+				assert.True(t, stored.DeletedAt.Valid)
+				assert.Empty(t, stored.Email)
+				registerEnabled, passwordRegister, emailVerification, generateToken := common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled, constant.GenerateDefaultToken
+				common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled, constant.GenerateDefaultToken = true, true, true, false
+				t.Cleanup(func() {
+					common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled, constant.GenerateDefaultToken = registerEnabled, passwordRegister, emailVerification, generateToken
+				})
+				normalized := model.NormalizeEmail(email)
+				common.RegisterVerificationCodeWithKey(normalized, "123456", common.EmailVerificationPurpose)
+				t.Cleanup(func() { common.DeleteKey(normalized, common.EmailVerificationPurpose) })
+				registration := fmt.Sprintf(`{"username":"new-lifecycle-owner","email":%q,"password":"new-account-password","verification_code":"123456"}`, email)
+				response := securityEnrollmentRequest(http.MethodPost, "/api/user/register", registration, "", service.AuthIdentity{}, Register)
+				require.Contains(t, response.Body.String(), `"success":true`)
+				replacement, err := model.GetUniqueUserByEmail(normalized)
+				require.NoError(t, err)
+				assert.NotEqual(t, user.Id, replacement.Id)
+				assert.Equal(t, normalized, replacement.Email)
+				_, err = model.RedeemPasswordResetFlow(email, reset, "new-owner-password")
+				assert.Error(t, err)
+			}
+			var audit model.AuditLog
+			require.NoError(t, model.LOG_DB.Where("action = ?", "user.deleted_account_case_completed").Last(&audit).Error)
+			assert.Equal(t, admin.Id, audit.UserId)
+			encoded, err := common.Marshal(audit)
+			require.NoError(t, err)
+			for _, secret := range []string{proof, invitation.Data.Token, "enrollment-password", email} {
+				assert.NotContains(t, string(encoded), secret)
+			}
+		})
+	}
+}
+
+func TestDeletedAccountReviewRejectsUnverifiedDeletion(t *testing.T) {
+	t.Setenv("DELETED_ACCOUNT_RECOVERY_ENABLED", "true")
+	previous := common.PasswordLoginEnabled
+	common.PasswordLoginEnabled = true
+	t.Cleanup(func() { common.PasswordLoginEnabled = previous })
+	user, _ := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.DeletedAccountCase{}))
+	operator := &model.User{Username: "support", AffCode: "support", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Password: user.Password}
+	require.NoError(t, model.DB.Create(operator).Error)
+	bundle, err := service.CreateLoginSession(operator.Id, "password", "127.0.0.1", "support")
+	require.NoError(t, err)
+	identity, err := service.ParseAccessToken(bundle.AccessToken)
+	require.NoError(t, err)
+
+	// This tombstone has no self-deletion evidence, even if a legacy audit
+	// happens to mention the account and a similarly timed self-deletion.
+	_, err = user.Delete()
+	require.NoError(t, err)
+	var deleted model.User
+	require.NoError(t, model.DB.Unscoped().First(&deleted, user.Id).Error)
+	require.True(t, deleted.DeletedAt.Valid)
+	assert.Empty(t, deleted.DeletedAccountActions())
+	_, _, err = model.GetDeletedAccountCases(identity, user.Id)
+	assert.ErrorIs(t, err, model.ErrDeletedAccountUnavailable)
+	for _, action := range []model.DeletedAccountAction{model.DeletedAccountRestore, model.DeletedAccountReleaseEmail} {
+		_, token, err := model.OpenDeletedAccountCase(identity, user.Id, deleted.AuthVersion, action, "support-42")
+		assert.ErrorIs(t, err, model.ErrDeletedAccountUnavailable)
+		assert.Empty(t, token)
+	}
+}
+
+func TestAccountBoundPasswordResetRejectsReboundMailboxAndReplay(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	const email = "alice@example.com"
+	require.NoError(t, model.BindEmailToUser(user, email))
+	oldToken, _, err := model.CreatePasswordResetFlow(email, time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	require.NoError(t, model.BindEmailToUser(user, "alice-alternate@example.com"))
+	require.NoError(t, model.BindEmailToUser(user, email))
+	_, err = model.RedeemPasswordResetFlow(email, oldToken, "must-not-set-this-password")
+	assert.ErrorIs(t, err, model.ErrAuthFlowInvalid)
+	_, _, err = service.ValidateLoginSession(identity)
+	require.NoError(t, err)
+
+	token, _, err := model.CreatePasswordResetFlow(email, time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	const newPassword = "new-password-for-original-account"
+	reset, err := model.RedeemPasswordResetFlow(email, token, newPassword)
+	require.NoError(t, err)
+	assert.Equal(t, user.Id, reset.Id)
+	_, err = model.RedeemPasswordResetFlow(email, token, "must-not-replay")
+	assert.ErrorIs(t, err, model.ErrAuthFlowConsumed)
+	_, _, err = service.ValidateLoginSession(identity)
+	assert.Error(t, err)
+	var stored model.User
+	require.NoError(t, model.DB.First(&stored, user.Id).Error)
+	assert.True(t, common.ValidatePasswordAndHash(newPassword, stored.Password))
+}
 
 // ---------------------------------------------------------------------------
 // channel.go pure helpers
@@ -980,17 +1236,6 @@ func TestAccountSecurityEmailSMTPUsesLocalizedTemplate(t *testing.T) {
 // and the security audit that single-token routes already had.
 // ---------------------------------------------------------------------------
 
-// stubTokenUserAuth seeds the operator identity that TokenOperationAudit and the
-// batch handlers read, without spinning up the full session/JWT auth chain.
-func stubTokenUserAuth(userID int) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		c.Set("id", userID)
-		c.Set("username", "batch-audit-owner")
-		c.Set("role", common.RoleCommonUser)
-		c.Next()
-	}
-}
-
 // TestBatchCreateDefaultsAllowUserQuotaQuery locks in the merge requirement that
 // batch-created tokens inherit the same quota-query default as single-token
 // creation: on unless the caller explicitly turns it off.
@@ -1005,7 +1250,9 @@ func TestBatchCreateDefaultsAllowUserQuotaQuery(t *testing.T) {
 		{name: "explicit true turns it on", field: true, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := setupTokenControllerTestDB(t)
+			_, identity := setupSecurityEnrollmentTest(t)
+			db := model.DB
+			require.NoError(t, db.AutoMigrate(&model.Token{}))
 			body := map[string]any{
 				"names":           []string{"batch-quota"},
 				"expired_time":    -1,
@@ -1015,8 +1262,9 @@ func TestBatchCreateDefaultsAllowUserQuotaQuery(t *testing.T) {
 			if tc.field != nil {
 				body["allow_user_quota_query"] = tc.field
 			}
-			ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/token/batch/create", body, 1)
-			CreateTokenBatch(ctx)
+			payload, err := common.Marshal(body)
+			require.NoError(t, err)
+			recorder := securityEnrollmentRequest(http.MethodPost, "/api/token/batch/create", string(payload), "", identity, CreateTokenBatch)
 
 			response := decodeAPIResponse(t, recorder)
 			require.True(t, response.Success, response.Message)
@@ -1069,19 +1317,17 @@ func TestBatchUpdateAllowUserQuotaQuerySelective(t *testing.T) {
 	}
 }
 
-// setupBatchTokenAuditRouter wires the batch token routes through the
-// TokenOperationAudit middleware with a stub operator identity, so the audit
-// behavior of POST /api/token/batch/create and PUT /api/token/batch can be
-// observed without the full session/JWT auth chain.
-func setupBatchTokenAuditRouter(t *testing.T, userID int) *gin.Engine {
+func setupBatchTokenAuditRouter(t *testing.T) (*gin.Engine, int, string) {
 	t.Helper()
-	db := setupTokenControllerTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.AuditLog{}))
+	user, _ := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
+	bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "token-audit-test")
+	require.NoError(t, err)
 	router := gin.New()
-	tokenRoutes := router.Group("/api/token", stubTokenUserAuth(userID), middleware.TokenOperationAudit())
+	tokenRoutes := router.Group("/api/token", middleware.UserAuth(), middleware.TokenOperationAudit())
 	tokenRoutes.POST("/batch/create", CreateTokenBatch)
 	tokenRoutes.PUT("/batch", UpdateTokenBatch)
-	return router
+	return router, user.Id, bundle.AccessToken
 }
 
 // TestBatchTokenRoutesAreAuditedKeyless locks in that the batch create and
@@ -1090,8 +1336,7 @@ func setupBatchTokenAuditRouter(t *testing.T, userID int) *gin.Engine {
 // params never contain the generated token key.
 func TestBatchTokenRoutesAreAuditedKeyless(t *testing.T) {
 	t.Run("batch create records a keyless audit entry", func(t *testing.T) {
-		const userID = 1
-		router := setupBatchTokenAuditRouter(t, userID)
+		router, userID, accessToken := setupBatchTokenAuditRouter(t)
 		body, err := common.Marshal(map[string]any{
 			"names":           []string{"audit-batch"},
 			"expired_time":    -1,
@@ -1101,6 +1346,7 @@ func TestBatchTokenRoutesAreAuditedKeyless(t *testing.T) {
 		require.NoError(t, err)
 		request := httptest.NewRequest(http.MethodPost, "/api/token/batch/create", bytes.NewReader(body))
 		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+accessToken)
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, request)
 
@@ -1108,7 +1354,7 @@ func TestBatchTokenRoutesAreAuditedKeyless(t *testing.T) {
 		require.True(t, response.Success, recorder.Body.String())
 
 		var events []model.AuditLog
-		require.NoError(t, model.DB.Where("user_id = ? AND action = ?", userID, "token.create_batch").Find(&events).Error)
+		require.NoError(t, model.LOG_DB.Where("user_id = ? AND action = ?", userID, "token.create_batch").Find(&events).Error)
 		require.Len(t, events, 1, "POST /api/token/batch/create must record exactly one audit entry")
 		entry := events[0]
 		assert.True(t, entry.Success)
@@ -1125,13 +1371,13 @@ func TestBatchTokenRoutesAreAuditedKeyless(t *testing.T) {
 	})
 
 	t.Run("batch update records a keyless audit entry", func(t *testing.T) {
-		const userID = 1
-		router := setupBatchTokenAuditRouter(t, userID)
+		router, userID, accessToken := setupBatchTokenAuditRouter(t)
 		owned := seedToken(t, model.DB, userID, "audit-owned", "audit-owned-key-secret")
 		body, err := common.Marshal(map[string]any{"ids": []int{owned.Id}, "group": "default"})
 		require.NoError(t, err)
 		request := httptest.NewRequest(http.MethodPut, "/api/token/batch", bytes.NewReader(body))
 		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+accessToken)
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, request)
 
@@ -1139,7 +1385,7 @@ func TestBatchTokenRoutesAreAuditedKeyless(t *testing.T) {
 		require.True(t, response.Success, recorder.Body.String())
 
 		var events []model.AuditLog
-		require.NoError(t, model.DB.Where("user_id = ? AND action = ?", userID, "token.update_batch").Find(&events).Error)
+		require.NoError(t, model.LOG_DB.Where("user_id = ? AND action = ?", userID, "token.update_batch").Find(&events).Error)
 		require.Len(t, events, 1, "PUT /api/token/batch must record exactly one audit entry")
 		entry := events[0]
 		assert.True(t, entry.Success)
@@ -1216,4 +1462,553 @@ func TestGetLatestReleaseProxiesReleaseListWithPrereleases(t *testing.T) {
 	require.NotNil(t, rc, "the pre-release must be present in the proxied list")
 	assert.Equal(t, true, rc["prerelease"])
 	assert.Equal(t, false, rc["draft"])
+}
+
+func setupDeletedAccountClaimTest(t *testing.T, action model.DeletedAccountAction, withMFA bool) (*model.User, *model.DeletedAccountCase, string) {
+	t.Helper()
+	t.Setenv("DELETED_ACCOUNT_RECOVERY_ENABLED", "true")
+	previous := common.PasswordLoginEnabled
+	common.PasswordLoginEnabled = true
+	t.Cleanup(func() { common.PasswordLoginEnabled = previous })
+	user, identity := setupSecurityEnrollmentTest(t)
+	t.Setenv("LOG_SQL_DSN", "")
+	logDB := model.LOG_DB
+	require.NoError(t, model.InitLogDB())
+	model.LOG_DB = logDB
+	require.NoError(t, model.DB.AutoMigrate(&model.DeletedAccountCase{}))
+	require.NoError(t, model.DB.Model(user).Update("email", "Original@example.com").Error)
+	if withMFA {
+		require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+	}
+	_, err := model.DeleteUserForSession(identity)
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Unscoped().First(user, user.Id).Error)
+	operator := &model.User{Username: "claim-review-admin", AffCode: "claim-review-admin", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Password: user.Password}
+	require.NoError(t, model.DB.Create(operator).Error)
+	bundle, err := service.CreateLoginSession(operator.Id, "password", "127.0.0.1", "claim-review-test")
+	require.NoError(t, err)
+	admin, err := service.ParseAccessToken(bundle.AccessToken)
+	require.NoError(t, err)
+	review, invitation, err := model.OpenDeletedAccountCase(admin, user.Id, user.SelfDeletionVersion, action, "support-claim-42")
+	require.NoError(t, err)
+	return user, review, invitation
+}
+
+func TestDeletedAccountFailedEmailDeliveryAllowsReauthenticatedRetry(t *testing.T) {
+	user, review, invitation := setupDeletedAccountClaimTest(t, model.DeletedAccountReleaseEmail, false)
+	configureEmailDelivery(t, map[string]string{"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.com"})
+	var proofs []string
+	http.DefaultTransport = emailHTTPTransport(func(request *http.Request) (*http.Response, error) {
+		var mail struct {
+			HTML string `json:"html"`
+		}
+		require.NoError(t, common.DecodeJson(request.Body, &mail))
+		match := regexp.MustCompile(`<strong>([A-Za-z0-9_-]{43})</strong>`).FindStringSubmatch(mail.HTML)
+		require.Len(t, match, 2)
+		proofs = append(proofs, match[1])
+		var authenticated model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("action = ?", "user.deleted_account_authentication").Last(&authenticated).Error)
+		assert.True(t, authenticated.Success, "successful authentication is logged before attempting email delivery")
+		assert.Equal(t, user.Id, authenticated.UserId)
+		status, body := http.StatusOK, `{"id":"delivered-retry"}`
+		if len(proofs) == 1 {
+			status, body = http.StatusServiceUnavailable, `{"message":"delivery rejected"}`
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})
+	router := gin.New()
+	router.POST("/api/user/deleted-account/confirm", ConfirmDeletedAccount)
+	claim := func(password string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"action":"release_email","token":%q,"password":%q,"consent":true}`, invitation, password)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/user/deleted-account/confirm", strings.NewReader(body)))
+		return response
+	}
+	response := claim("enrollment-password")
+	require.Equal(t, http.StatusBadRequest, response.Code)
+	require.Len(t, proofs, 1)
+	var authenticated model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "user.deleted_account_authentication").Last(&authenticated).Error)
+	assert.True(t, authenticated.Success, "authentication success survives failed delivery and claim rollback")
+	assert.Equal(t, http.StatusOK, authenticated.Status, "the audit describes the authentication step, not SMTP failure")
+	assert.Empty(t, response.Header().Get("Set-Cookie"))
+	var pending model.DeletedAccountCase
+	require.NoError(t, model.DB.First(&pending, review.ID).Error)
+	assert.Zero(t, pending.ClaimedAt)
+	assert.Zero(t, pending.ConfirmedAt)
+	assert.Equal(t, 1, pending.Attempts)
+	assert.LessOrEqual(t, pending.ExpiresAt, review.ExpiresAt)
+	_, err := model.GetAuthFlow(invitation, model.AuthFlowMatch{Purpose: "deleted_account_invite", Intent: "release_email"})
+	require.NoError(t, err)
+	assert.Error(t, model.ConfirmDeletedAccountEmail(proofs[0]), "a late delivery must not publish claimant consent")
+	require.Equal(t, http.StatusBadRequest, claim("wrong-password").Code)
+	require.Len(t, proofs, 1, "retry must require the password again, not just reopen the mailbox step")
+	require.NoError(t, model.DB.First(&pending, review.ID).Error)
+	assert.Equal(t, 2, pending.Attempts)
+	response = claim("enrollment-password")
+	require.Contains(t, response.Body.String(), `"success":true`)
+	require.Len(t, proofs, 2)
+	assert.NotEqual(t, proofs[0], proofs[1])
+	assert.NotContains(t, response.Body.String(), proofs[1])
+	assert.Error(t, model.ConfirmDeletedAccountEmail(proofs[0]))
+	assert.Error(t, model.CancelDeletedAccountEmailDelivery(invitation, proofs[0]), "a stale failure must not cancel the new claim")
+	require.NoError(t, model.ConfirmDeletedAccountEmail(proofs[1]))
+	assert.Error(t, model.CancelDeletedAccountEmailDelivery(invitation, proofs[1]), "confirmed consent cannot be reopened")
+	require.Equal(t, http.StatusBadRequest, claim("enrollment-password").Code)
+	require.NoError(t, model.DB.First(&pending, review.ID).Error)
+	assert.Positive(t, pending.ConfirmedAt)
+	assert.Equal(t, 3, pending.Attempts)
+	var stored model.User
+	require.NoError(t, model.DB.Unscoped().First(&stored, user.Id).Error)
+	assert.True(t, stored.DeletedAt.Valid)
+	assert.Equal(t, "Original@example.com", stored.Email)
+}
+
+func TestDeletedAccountFailedEmailDeliveryPreservesMFAAndAttemptBudget(t *testing.T) {
+	user, review, invitation := setupDeletedAccountClaimTest(t, model.DeletedAccountReleaseEmail, true)
+	configureEmailDelivery(t, map[string]string{"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.com"})
+	calls := 0
+	http.DefaultTransport = emailHTTPTransport(func(request *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(`{"message":"delivery rejected"}`)), Header: make(http.Header)}, nil
+	})
+	code, err := totp.GenerateCode("JBSWY3DPEHPK3PXP", time.Now())
+	require.NoError(t, err)
+	body := fmt.Sprintf(`{"action":"release_email","token":%q,"password":"enrollment-password","totp_code":%q,"consent":true}`, invitation, code)
+	response := securityEnrollmentRequest(http.MethodPost, "/api/user/deleted-account/confirm", body, "", service.AuthIdentity{}, ConfirmDeletedAccount)
+	require.Equal(t, http.StatusBadRequest, response.Code)
+	require.Equal(t, 1, calls)
+	// Rollback must not delete the consumed assertion or allow a password-only retry.
+	_, _, err = model.ConfirmDeletedAccount(invitation, model.DeletedAccountReleaseEmail, "enrollment-password", code)
+	assert.Error(t, err)
+	_, _, err = model.ConfirmDeletedAccount(invitation, model.DeletedAccountReleaseEmail, "enrollment-password", "")
+	assert.Error(t, err)
+	for range 2 {
+		_, _, err = model.ConfirmDeletedAccount(invitation, model.DeletedAccountReleaseEmail, "wrong-password", "")
+		assert.Error(t, err)
+	}
+	_, _, err = model.ConfirmDeletedAccount(invitation, model.DeletedAccountReleaseEmail, "enrollment-password", "")
+	assert.Error(t, err)
+	var pending model.DeletedAccountCase
+	require.NoError(t, model.DB.First(&pending, review.ID).Error)
+	assert.Equal(t, 5, pending.Attempts, "send failure and all reauthentication failures retain the shared case budget")
+	assert.Zero(t, pending.ClaimedAt)
+	assert.Zero(t, pending.ConfirmedAt)
+	twoFA, err := model.GetTwoFAByUserId(user.Id)
+	require.NoError(t, err)
+	require.NotNil(t, twoFA)
+	assert.True(t, twoFA.IsEnabled)
+	assert.Equal(t, "JBSWY3DPEHPK3PXP", twoFA.Secret)
+}
+
+func TestDeletedAccountAuthenticationFailuresAreAudited(t *testing.T) {
+	user, review, invitation := setupDeletedAccountClaimTest(t, model.DeletedAccountRestore, true)
+	router := gin.New()
+	router.POST("/api/user/deleted-account/confirm", ConfirmDeletedAccount)
+	lockedUntil := time.Now().Add(time.Hour)
+	for i, input := range []struct {
+		password, code, expectedMethod, expectedCode string
+		lock                                         bool
+	}{
+		{password: "wrong-password", code: "123456", expectedMethod: "password", expectedCode: "invalid_password"},
+		{password: "enrollment-password", code: "invalid-totp", expectedMethod: "totp", expectedCode: "invalid_totp"},
+		{password: "enrollment-password", code: "123456", expectedMethod: "totp", expectedCode: "totp_locked", lock: true},
+		{password: "wrong-password", code: "123456", expectedMethod: "password", expectedCode: "invalid_password"},
+		{password: "wrong-password", code: "123456", expectedMethod: "password", expectedCode: "invalid_password"},
+		{password: "enrollment-password", code: "123456", expectedMethod: "password", expectedCode: "attempt_limit"},
+	} {
+		if input.lock {
+			require.NoError(t, model.DB.Model(&model.TwoFA{}).Where("user_id = ?", user.Id).Update("locked_until", lockedUntil).Error)
+		}
+		body := fmt.Sprintf(`{"action":"restore","token":%q,"password":%q,"totp_code":%q,"consent":true}`, invitation, input.password, input.code)
+		request := httptest.NewRequest(http.MethodPost, "/api/user/deleted-account/confirm", strings.NewReader(body))
+		request.Header.Set("User-Agent", "deleted-account-audit-test")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		require.Equal(t, http.StatusBadRequest, response.Code)
+		var entry model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("action = ?", "user.deleted_account_authentication").Last(&entry).Error)
+		assert.Equal(t, user.Id, entry.UserId)
+		assert.Zero(t, entry.ActorRole, "the invitation does not create an authenticated actor")
+		assert.False(t, entry.Success)
+		assert.Equal(t, http.StatusBadRequest, entry.Status)
+		assert.Equal(t, "192.0.2.1", entry.Ip)
+		require.NotNil(t, entry.Other.Op)
+		params, err := common.Marshal(entry.Other.Op.Params)
+		require.NoError(t, err)
+		assert.JSONEq(t, fmt.Sprintf(`{"case_id":%d,"deletion_version":%d,"action":"restore","attempts":%d,"method":%q,"code":%q,"success":false}`, review.ID, review.DeletionVersion, min(i+1, 5), input.expectedMethod, input.expectedCode), string(params))
+		require.NotNil(t, entry.Other.AuditInfo)
+		assert.Equal(t, http.MethodPost, entry.Other.AuditInfo.Method)
+		assert.Equal(t, "/api/user/deleted-account/confirm", entry.Other.AuditInfo.Route)
+		encoded, err := common.Marshal(entry)
+		require.NoError(t, err)
+		for _, secret := range []string{invitation, input.password, input.code, user.Password, "Original@example.com", "JBSWY3DPEHPK3PXP"} {
+			assert.NotContains(t, string(encoded), secret)
+		}
+	}
+	var pending model.DeletedAccountCase
+	require.NoError(t, model.DB.First(&pending, review.ID).Error)
+	assert.Equal(t, 5, pending.Attempts)
+	assert.Zero(t, pending.ClaimedAt)
+	var events int64
+	require.NoError(t, model.LOG_DB.Model(&model.AuditLog{}).Where("action = ?", "user.deleted_account_authentication").Count(&events).Error)
+	assert.EqualValues(t, 6, events)
+	_, err := model.GetAuthFlow(invitation, model.AuthFlowMatch{Purpose: "deleted_account_invite", Intent: "restore"})
+	assert.NoError(t, err, "failed authentication must charge attempts without consuming consent")
+}
+
+func TestDeletedAccountClaimRejectsChangedCredentialSnapshot(t *testing.T) {
+	for _, change := range []string{"password hash", "auth version", "email", "deletion", "enable MFA", "replace MFA"} {
+		t.Run(change, func(t *testing.T) {
+			user, review, invitation := setupDeletedAccountClaimTest(t, model.DeletedAccountRestore, change == "replace MFA")
+			var patch map[string]any
+			switch change {
+			case "password hash":
+				hash, err := common.HashAccountPassword("enrollment-password")
+				require.NoError(t, err)
+				patch = map[string]any{"password": hash}
+			case "auth version":
+				patch = map[string]any{"auth_version": user.AuthVersion + 1}
+			case "email":
+				patch = map[string]any{"email": "changed@example.com"}
+			case "deletion":
+				patch = map[string]any{"deleted_at": user.DeletedAt.Time.Add(time.Second)}
+			}
+			changed := false
+			const callback = "test:deleted_account_credential_change"
+			require.NoError(t, model.DB.Callback().Query().After("gorm:query").Register(callback, func(db *gorm.DB) {
+				if changed || db.Statement.Table != "two_fas" {
+					return
+				}
+				changed = true
+				// Commit a credential change after the preliminary SELECTs returned
+				// their original snapshots, before claimant consent can be written.
+				if change == "enable MFA" {
+					require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+				} else if change == "replace MFA" {
+					require.NoError(t, model.DB.Model(&model.TwoFA{}).Where("user_id = ?", user.Id).Update("secret", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").Error)
+				} else {
+					require.NoError(t, model.DB.Unscoped().Model(&model.User{}).Where("id = ?", user.Id).Updates(patch).Error)
+				}
+			}))
+			t.Cleanup(func() { require.NoError(t, model.DB.Callback().Query().Remove(callback)) })
+			code, err := totp.GenerateCode("JBSWY3DPEHPK3PXP", time.Now())
+			require.NoError(t, err)
+			_, _, err = model.ConfirmDeletedAccount(invitation, model.DeletedAccountRestore, "enrollment-password", code)
+			require.True(t, changed)
+			assert.Error(t, err)
+			var pending model.DeletedAccountCase
+			require.NoError(t, model.DB.First(&pending, review.ID).Error)
+			assert.Equal(t, 1, pending.Attempts)
+			assert.Zero(t, pending.ClaimedAt)
+			assert.Zero(t, pending.ConfirmedAt)
+			_, err = model.GetAuthFlow(invitation, model.AuthFlowMatch{Purpose: "deleted_account_invite", Intent: "restore"})
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestDeletedAccountRejectedClaimsAreAuditedWithoutClaimantData(t *testing.T) {
+	user, review, invitation := setupDeletedAccountClaimTest(t, model.DeletedAccountRestore, false)
+	previous := common.PasswordLoginEncryptionEnabled
+	t.Cleanup(func() { common.PasswordLoginEncryptionEnabled = previous })
+	router := gin.New()
+	router.POST("/api/user/deleted-account/confirm", ConfirmDeletedAccount)
+	for _, input := range []struct {
+		name, body, code string
+		encrypted        bool
+	}{
+		{name: "malformed JSON", body: `{"password":"private-password",`, code: "rejected_request"},
+		{name: "invalid invitation", body: `{"token":"private-invitation","action":"restore","password":"private-password","consent":true}`, code: "rejected_request"},
+		{name: "unknown invitation", body: fmt.Sprintf(`{"token":%q,"action":"restore","password":"private-password","consent":true}`, strings.Repeat("A", 43)), code: "verification_unavailable"},
+		{name: "missing consent", body: fmt.Sprintf(`{"token":%q,"action":"restore","password":"private-password","consent":false}`, invitation), code: "rejected_request"},
+		{name: "encrypted password", body: fmt.Sprintf(`{"token":%q,"action":"restore","password_encrypted":"private-ciphertext","encryption_key_id":"private-key-id","consent":true}`, invitation), code: "invalid_encrypted_password", encrypted: true},
+	} {
+		t.Run(input.name, func(t *testing.T) {
+			common.PasswordLoginEncryptionEnabled = input.encrypted
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/user/deleted-account/confirm", strings.NewReader(input.body)))
+			require.Equal(t, http.StatusBadRequest, response.Code)
+			var entry model.AuditLog
+			require.NoError(t, model.LOG_DB.Where("action = ?", "user.deleted_account_authentication").Last(&entry).Error)
+			assert.Zero(t, entry.UserId, "unverified input cannot identify an audit owner")
+			assert.Zero(t, entry.ActorRole)
+			assert.False(t, entry.Success)
+			assert.Equal(t, http.StatusBadRequest, entry.Status)
+			require.NotNil(t, entry.Other.Op)
+			params, err := common.Marshal(entry.Other.Op.Params)
+			require.NoError(t, err)
+			assert.JSONEq(t, fmt.Sprintf(`{"method":"password","code":%q,"success":false}`, input.code), string(params))
+			encoded, err := common.Marshal(entry)
+			require.NoError(t, err)
+			for _, secret := range []string{invitation, strings.Repeat("A", 43), "private-password", "private-invitation", "private-ciphertext", "private-key-id", user.Password, "Original@example.com"} {
+				assert.NotContains(t, string(encoded), secret)
+			}
+		})
+	}
+	var pending model.DeletedAccountCase
+	require.NoError(t, model.DB.First(&pending, review.ID).Error)
+	assert.Zero(t, pending.Attempts, "rejected input never reaches credential authentication")
+	assert.Zero(t, pending.ClaimedAt)
+}
+
+func TestDeletedAccountSuccessfulAuthenticationAndEmailAttemptsAreAudited(t *testing.T) {
+	for _, withMFA := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mfa_%t", withMFA), func(t *testing.T) {
+			user, review, invitation := setupDeletedAccountClaimTest(t, model.DeletedAccountReleaseEmail, withMFA)
+			configureEmailDelivery(t, map[string]string{"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.com"})
+			var proof string
+			http.DefaultTransport = emailHTTPTransport(func(request *http.Request) (*http.Response, error) {
+				var mail struct {
+					HTML string `json:"html"`
+				}
+				require.NoError(t, common.DecodeJson(request.Body, &mail))
+				match := regexp.MustCompile(`<strong>([A-Za-z0-9_-]{43})</strong>`).FindStringSubmatch(mail.HTML)
+				require.Len(t, match, 2)
+				proof = match[1]
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"audit-mail"}`)), Header: make(http.Header)}, nil
+			})
+			router := gin.New()
+			router.POST("/api/user/deleted-account/confirm", ConfirmDeletedAccount)
+			router.POST("/api/user/deleted-account/email", ConfirmDeletedAccountEmail)
+			code, method := "", "password"
+			if withMFA {
+				var err error
+				code, err = totp.GenerateCode("JBSWY3DPEHPK3PXP", time.Now())
+				require.NoError(t, err)
+				method = "password_totp"
+			}
+			body := fmt.Sprintf(`{"action":"release_email","token":%q,"password":"enrollment-password","totp_code":%q,"consent":true}`, invitation, code)
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/user/deleted-account/confirm", strings.NewReader(body)))
+			require.Contains(t, response.Body.String(), `"success":true`)
+			require.NotEmpty(t, proof)
+			var authentication model.AuditLog
+			require.NoError(t, model.LOG_DB.Where("action = ?", "user.deleted_account_authentication").Last(&authentication).Error)
+			assert.Equal(t, user.Id, authentication.UserId)
+			assert.Zero(t, authentication.ActorRole)
+			assert.True(t, authentication.Success)
+			assert.Equal(t, http.StatusOK, authentication.Status)
+			require.NotNil(t, authentication.Other.Op)
+			params, err := common.Marshal(authentication.Other.Op.Params)
+			require.NoError(t, err)
+			assert.JSONEq(t, fmt.Sprintf(`{"case_id":%d,"deletion_version":%d,"action":"release_email","attempts":1,"method":%q,"code":"verified","success":true}`, review.ID, review.DeletionVersion, method), string(params))
+			var flow *model.AuthFlow
+			flow, err = model.GetAuthFlow(proof, model.AuthFlowMatch{Purpose: "deleted_account_email"})
+			require.NoError(t, err)
+			for _, attempt := range []struct {
+				name, body, code string
+				known, success   bool
+			}{
+				{name: "malformed", body: `{"token":"private-proof",`, code: "rejected_request"},
+				{name: "invalid", body: `{"token":"private-proof"}`, code: "rejected_request"},
+				{name: "unknown", body: fmt.Sprintf(`{"token":%q,"case_id":"private-coordinate","action":"private-action"}`, strings.Repeat("A", 43)), code: "verification_unavailable"},
+				{name: "expired", body: fmt.Sprintf(`{"token":%q}`, proof), code: "proof_expired", known: true},
+				{name: "verified", body: fmt.Sprintf(`{"token":%q}`, proof), code: "verified", known: true, success: true},
+				{name: "replayed", body: fmt.Sprintf(`{"token":%q}`, proof), code: "proof_replayed", known: true},
+			} {
+				if attempt.name == "expired" {
+					require.NoError(t, model.DB.Model(&model.AuthFlow{}).Where("id = ?", flow.Id).Update("expires_at", time.Now().Add(-time.Minute)).Error)
+				} else if attempt.name == "verified" {
+					require.NoError(t, model.DB.Model(&model.AuthFlow{}).Where("id = ?", flow.Id).Update("expires_at", flow.ExpiresAt).Error)
+				}
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/user/deleted-account/email", strings.NewReader(attempt.body)))
+				status := http.StatusBadRequest
+				if attempt.success {
+					status = http.StatusOK
+				}
+				require.Equal(t, status, response.Code, attempt.name)
+				var event model.AuditLog
+				require.NoError(t, model.LOG_DB.Where("action = ?", "user.deleted_account_email_verification").Last(&event).Error, attempt.name)
+				assert.Equal(t, attempt.success, event.Success, attempt.name)
+				assert.Equal(t, status, event.Status)
+				assert.Zero(t, event.ActorRole)
+				require.NotNil(t, event.Other.Op)
+				params, err := common.Marshal(event.Other.Op.Params)
+				require.NoError(t, err)
+				if attempt.known {
+					assert.Equal(t, user.Id, event.UserId)
+					assert.JSONEq(t, fmt.Sprintf(`{"case_id":%d,"deletion_version":%d,"action":"release_email","method":"email","code":%q,"success":%t}`, review.ID, review.DeletionVersion, attempt.code, attempt.success), string(params))
+				} else {
+					assert.Zero(t, event.UserId)
+					assert.JSONEq(t, fmt.Sprintf(`{"method":"email","code":%q,"success":false}`, attempt.code), string(params))
+				}
+				encoded, err := common.Marshal([]model.AuditLog{authentication, event})
+				require.NoError(t, err)
+				for _, secret := range []string{invitation, proof, "enrollment-password", user.Password, "Original@example.com", "JBSWY3DPEHPK3PXP", "private-proof", "private-coordinate", "private-action", strings.Repeat("A", 43)} {
+					assert.NotContains(t, string(encoded), secret)
+				}
+				if code != "" {
+					assert.NotContains(t, string(encoded), code)
+				}
+			}
+		})
+	}
+}
+
+// Single creation must authenticate a durable dashboard credential, bind the
+// server-selected owner epoch, and preserve options used by relay requests.
+func TestAddTokenThroughUserAuthPreservesIssuanceContracts(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		credential string
+		quota      string
+		ordered    bool
+		status     int
+	}{
+		{name: "browser omitted quota and inherited groups", credential: "browser", status: http.StatusOK},
+		{name: "browser false quota and ordered groups", credential: "browser", quota: "false", ordered: true, status: http.StatusOK},
+		{name: "scoped PAT true quota and ordered groups", credential: "pat", quota: "true", ordered: true, status: http.StatusOK},
+		{name: "validated legacy false quota and inherited groups", credential: "legacy", quota: "false", status: http.StatusOK},
+		{name: "restored browser current epoch", credential: "restored", quota: "true", status: http.StatusOK},
+		{name: "PAT without write scope cannot issue", credential: "read_pat", status: http.StatusForbidden},
+		{name: "unrecognized legacy cannot issue", credential: "invalid_legacy", status: http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var user *model.User
+			var staleBrowser string
+			var historical *model.Token
+			if tc.credential == "restored" {
+				var review *model.DeletedAccountCase
+				var invitation string
+				user, review, invitation = setupDeletedAccountClaimTest(t, model.DeletedAccountRestore, false)
+				require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
+				historical = seedToken(t, model.DB, user.Id, "before-restoration", "historicalSingleCreateKey")
+				var oldSession model.UserSession
+				require.NoError(t, model.DB.Where("user_id = ?", user.Id).First(&oldSession).Error)
+				var err error
+				staleBrowser, _, err = service.IssueAccessToken(service.AuthIdentity{UserID: user.Id, SessionID: oldSession.SID, UserAuthVersion: oldSession.UserAuthVersion, SessionVersion: oldSession.Version})
+				require.NoError(t, err)
+				_, _, err = model.ConfirmDeletedAccount(invitation, model.DeletedAccountRestore, "enrollment-password", "")
+				require.NoError(t, err)
+				bundle, err := service.CreateLoginSession(review.OpenedBy, "password", "127.0.0.1", "single-create-restoration")
+				require.NoError(t, err)
+				operator, err := service.ParseAccessToken(bundle.AccessToken)
+				require.NoError(t, err)
+				version, caseID := strconv.FormatInt(review.DeletionVersion, 10), strconv.FormatInt(review.ID, 10)
+				context, err := common.Marshal(service.DeletedUserContext{UserID: user.Id, DeletionVersion: version, Ticket: review.Ticket, CaseID: caseID})
+				require.NoError(t, err)
+				proof := issueSecurityEnrollmentProof(t, operator, service.VerificationOperation{Scope: service.VerificationScopeDeletedUserRestore, Context: context}, service.VerificationMethodPassword)
+				body := fmt.Sprintf(`{"action":"restore","deletion_version":%q,"case_id":%q,"ticket":%q}`, version, caseID, review.Ticket)
+				completed := securityEnrollmentRequest(http.MethodPost, "/api/user/deleted-account/complete", body, proof, operator, withAccessTokenID(CompleteDeletedAccountCase, user.Id))
+				require.Equal(t, http.StatusOK, completed.Code)
+				require.True(t, decodeAPIResponse(t, completed).Success, completed.Body.String())
+				user = &model.User{Id: user.Id}
+				require.NoError(t, model.DB.First(user, user.Id).Error)
+				require.False(t, user.DeletedAt.Valid)
+				require.Equal(t, historical.RelayTokenEpoch+1, user.RelayTokenEpoch)
+			} else {
+				user, _ = setupSecurityEnrollmentTest(t)
+				require.NoError(t, model.DB.Model(user).Update("relay_token_epoch", 2).Error)
+				user.RelayTokenEpoch = 2
+				require.NoError(t, model.PublishUserAuthCache(user.Id))
+			}
+			// Initialize the production reserved-column quoting for every dialect.
+			t.Setenv("LOG_SQL_DSN", "")
+			logDB := model.LOG_DB
+			require.NoError(t, model.InitLogDB())
+			model.LOG_DB = logDB
+			require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
+			configureTokenAutoGroupsTest(t, "5", `["default","vip"]`)
+			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP","auto":"Auto"}`))
+
+			var credential string
+			switch tc.credential {
+			case "browser", "restored":
+				bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "single-create")
+				require.NoError(t, err)
+				credential = bundle.AccessToken
+			case "pat":
+				credential, _ = createScopedAccessToken(t, user.Id, 0, "api_key:write")
+			case "read_pat":
+				credential, _ = createScopedAccessToken(t, user.Id, 0, "api_key:read")
+			case "legacy", "invalid_legacy":
+				// Historical dashboard credentials occupy the full CHAR(32) column.
+				credential = "0123456789abcdef0123456789abcdef"
+				require.False(t, model.LegacyAccessTokensRetired(time.Now().Unix()))
+				require.NoError(t, model.DB.Model(user).Update("access_token", credential).Error)
+				owner, err := model.ValidateAccessToken(credential)
+				require.NoError(t, err)
+				require.NotNil(t, owner)
+				require.Equal(t, user.Id, owner.Id)
+				require.Equal(t, credential, owner.GetAccessToken())
+				if tc.credential == "invalid_legacy" {
+					credential = "unrecognized-legacy-credential"
+				}
+			}
+			router := gin.New()
+			tokens := router.Group("/api/token", middleware.UserAuth(), middleware.TokenOperationAudit())
+			tokens.POST("/", AddToken)
+			router.GET("/usage", middleware.TokenAuthReadOnly(), GetTokenUsage)
+			router.GET("/groups", middleware.TokenAuth(), func(c *gin.Context) {
+				c.JSON(http.StatusOK, service.GetRequestAutoGroups(c, user.Group))
+			})
+			input := map[string]any{
+				"name": "single-create", "expired_time": -1, "unlimited_quota": true,
+				"group": "auto", "cross_group_retry": true,
+				"user_id": user.Id + 100, "key": "attacker-selected-key", "relay_token_epoch": 99,
+			}
+			if tc.quota != "" {
+				input["allow_user_quota_query"] = tc.quota == "true"
+			}
+			if tc.ordered {
+				input["auto_groups"] = []string{"vip", "default"}
+			}
+			body, err := common.Marshal(input)
+			require.NoError(t, err)
+			if staleBrowser != "" {
+				rejected := accessTokenRequest(router, http.MethodPost, "/api/token/", staleBrowser, "", string(body))
+				require.Equal(t, http.StatusUnauthorized, rejected.Code, rejected.Body.String())
+			}
+			response := accessTokenRequest(router, http.MethodPost, "/api/token/", credential, "", string(body))
+			require.Equal(t, tc.status, response.Code, response.Body.String())
+			var created []model.Token
+			require.NoError(t, model.DB.Where("name = ?", "single-create").Find(&created).Error)
+			if tc.status != http.StatusOK {
+				require.Empty(t, created, "rejected credentials must not issue relay keys")
+				return
+			}
+			require.True(t, decodeAPIResponse(t, response).Success, response.Body.String())
+			require.Len(t, created, 1, "one HTTP create issues exactly one relay key")
+			token := created[0]
+			assert.Equal(t, user.Id, token.UserId)
+			assert.Equal(t, user.RelayTokenEpoch, token.RelayTokenEpoch)
+			require.NotEmpty(t, token.Key)
+			assert.NotEqual(t, "attacker-selected-key", token.Key)
+			assert.NotContains(t, response.Body.String(), token.Key)
+			assert.Equal(t, tc.quota != "false", token.AllowUserQuotaQuery)
+			assert.True(t, token.CrossGroupRetry)
+			if tc.ordered {
+				assert.JSONEq(t, `["vip","default"]`, token.AutoGroups)
+			} else {
+				assert.Empty(t, token.AutoGroups, "omission must inherit, not snapshot global groups")
+			}
+			// Changing global order must affect inherited keys, not explicit ones.
+			require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["vip"]`))
+			groups := accessTokenRequest(router, http.MethodGet, "/groups", "sk-"+token.Key, "", "")
+			require.Equal(t, http.StatusOK, groups.Code, groups.Body.String())
+			if tc.ordered {
+				assert.JSONEq(t, `["vip","default"]`, groups.Body.String())
+			} else {
+				assert.JSONEq(t, `["vip"]`, groups.Body.String())
+			}
+			usage := accessTokenRequest(router, http.MethodGet, "/usage", "sk-"+token.Key, "", "")
+			require.Equal(t, http.StatusOK, usage.Code, usage.Body.String())
+			var usageResponse struct {
+				Data map[string]any `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(usage.Body.Bytes(), &usageResponse))
+			_, exposesUserQuota := usageResponse.Data["user_quota"]
+			assert.Equal(t, tc.quota != "false", exposesUserQuota)
+			if historical != nil {
+				retired := accessTokenRequest(router, http.MethodGet, "/usage", "sk-"+historical.Key, "", "")
+				require.Equal(t, http.StatusUnauthorized, retired.Code, retired.Body.String())
+				var unchanged model.Token
+				require.NoError(t, model.DB.First(&unchanged, historical.Id).Error)
+				assert.Equal(t, historical.RelayTokenEpoch, unchanged.RelayTokenEpoch)
+				assert.Equal(t, historical.Key, unchanged.Key)
+			}
+		})
+	}
 }

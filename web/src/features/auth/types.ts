@@ -133,6 +133,7 @@ export interface SystemStatus {
     register_enabled?: boolean
     password_login_enabled?: boolean
     password_login_encryption_enabled?: boolean
+    deleted_account_recovery_enabled?: boolean
     password_register_enabled?: boolean
     image_generation_url?: string
     image_generation_open_mode?: string
@@ -182,6 +183,7 @@ export interface SystemStatus {
   register_enabled?: boolean
   password_login_enabled?: boolean
   password_login_encryption_enabled?: boolean
+  deleted_account_recovery_enabled?: boolean
   password_register_enabled?: boolean
   image_generation_url?: string
   image_generation_open_mode?: string

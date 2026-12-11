@@ -5,18 +5,23 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"github.com/QuantumNous/new-api/constant"
-	"github.com/gin-gonic/gin"
-	"github.com/pkg/errors"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/gin-gonic/gin"
+	"github.com/pkg/errors"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // --- merged from audio_test.go ---
@@ -732,4 +737,355 @@ func TestSaveTmpFile(t *testing.T) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, "hello", string(data))
+}
+
+// The SMTP fixture stops consuming or replying at a selected protocol boundary.
+// Cleanup releases the server and joins it, even if delivery regresses and hangs.
+func newStalledEmailSMTPServer(t *testing.T, stage string) (string, <-chan struct{}) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	stalled := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer conn.Close()
+		done <- serveStalledEmailSMTP(conn, stage, stalled, release)
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		close(release)
+		assert.NoError(t, <-done)
+	})
+	return listener.Addr().String(), stalled
+}
+
+func serveStalledEmailSMTP(conn net.Conn, stage string, stalled chan<- struct{}, release <-chan struct{}) error {
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
+	if stage == "greeting" || stage == "implicit_tls" {
+		close(stalled)
+		<-release
+		return nil
+	}
+	if stage == "data_write" {
+		if err := conn.(*net.TCPConn).SetReadBuffer(1024); err != nil {
+			return err
+		}
+	}
+	client := textproto.NewConn(conn)
+	if err := client.PrintfLine("220 localhost ESMTP"); err != nil {
+		return err
+	}
+	line, err := client.ReadLine()
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(line, "EHLO ") {
+		return fmt.Errorf("expected EHLO, got %q", line)
+	}
+	hello := "250 localhost"
+	if stage == "auth" {
+		hello = "250-localhost\r\n250 AUTH PLAIN"
+	} else if stage == "starttls" {
+		hello = "250-localhost\r\n250 STARTTLS"
+	}
+	if err := client.PrintfLine("%s", hello); err != nil {
+		return err
+	}
+	steps := []struct{ command, reply, stall string }{
+		{"MAIL FROM:", "250 sender accepted", ""},
+		{"RCPT TO:", "250 recipient accepted", "recipient"},
+		{"DATA", "354 send message", ""},
+	}
+	if stage == "starttls" {
+		steps = []struct{ command, reply, stall string }{{"STARTTLS", "220 begin TLS", ""}}
+	} else if stage == "auth" {
+		steps = append([]struct{ command, reply, stall string }{{"AUTH ", "", "auth"}}, steps...)
+	}
+	for _, step := range steps {
+		line, err := client.ReadLine()
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(line, step.command) {
+			return fmt.Errorf("expected %s, got %q", step.command, line)
+		}
+		if step.stall == stage {
+			close(stalled)
+			<-release
+			return nil
+		}
+		if err := client.PrintfLine("%s", step.reply); err != nil {
+			return err
+		}
+	}
+	if stage == "starttls" || stage == "data_write" {
+		close(stalled)
+		<-release
+		return nil
+	}
+	if _, err := io.Copy(io.Discard, client.DotReader()); err != nil {
+		return err
+	}
+	if stage == "data_ack" {
+		close(stalled)
+		<-release
+		return nil
+	}
+	if err := client.PrintfLine("250 message accepted"); err != nil {
+		return err
+	}
+	line, err = client.ReadLine()
+	if err != nil {
+		return err
+	}
+	if line != "QUIT" {
+		return fmt.Errorf("expected QUIT, got %q", line)
+	}
+	if stage == "quit_rejection" {
+		return client.PrintfLine("554 smtp-password reset-token receiver@example.com")
+	}
+	close(stalled)
+	<-release
+	return nil
+}
+
+func withEmailProviderSettings(t *testing.T, provider string) {
+	t.Helper()
+	OptionMapRWMutex.Lock()
+	previous := OptionMap
+	OptionMap = map[string]string{
+		"EmailProvider": provider,
+		"ResendApiKey":  "delivery-test-api-key",
+		"ResendFrom":    "sender@example.com",
+	}
+	OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		OptionMapRWMutex.Lock()
+		OptionMap = previous
+		OptionMapRWMutex.Unlock()
+	})
+}
+
+func TestEmailDeliveryContextStopsSMTPStalls(t *testing.T) {
+	for _, stage := range []string{"greeting", "implicit_tls", "starttls", "auth", "recipient", "data_write", "data_ack", "quit", "cancel_greeting"} {
+		t.Run(stage, func(t *testing.T) {
+			withSMTPSettings(t)
+			withEmailProviderSettings(t, "smtp")
+			serverStage := stage
+			if stage == "cancel_greeting" {
+				serverStage = "greeting"
+			}
+			address, stalled := newStalledEmailSMTPServer(t, serverStage)
+			SMTPServer = "127.0.0.1"
+			SMTPPort = mustEmailSMTPPort(t, address)
+			SMTPSSLEnabled = stage == "implicit_tls"
+			SMTPStartTLSEnabled = stage == "starttls"
+			SMTPInsecureSkipVerify = false
+			SMTPForceAuthLogin = false
+			SMTPAccount, SMTPToken = "", ""
+			SMTPFrom = "sender@example.com"
+			if stage == "auth" {
+				SMTPAccount, SMTPToken = SMTPFrom, "test-password"
+			}
+			content := "<p>reset link</p>"
+			if stage == "data_write" {
+				// Larger than loopback TCP buffers; the peer deliberately stops reading.
+				content = strings.Repeat("x", 8<<20)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			if stage == "cancel_greeting" {
+				cancel()
+				ctx, cancel = context.WithCancel(t.Context())
+			}
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- SendEmailWithContext(ctx, "Reset", "receiver@example.com", content) }()
+			select {
+			case <-stalled:
+			case err := <-result:
+				t.Fatalf("delivery returned before reaching %s: %v", stage, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("SMTP fixture did not reach the selected boundary")
+			}
+			want := context.DeadlineExceeded
+			if stage == "cancel_greeting" {
+				cancel()
+				want = context.Canceled
+			}
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, want)
+			case <-time.After(5 * time.Second):
+				t.Fatal("delivery did not stop after context completion")
+			}
+		})
+	}
+}
+
+func mustEmailSMTPPort(t *testing.T, address string) int {
+	t.Helper()
+	resolved, err := net.ResolveTCPAddr("tcp", address)
+	require.NoError(t, err)
+	return resolved.Port
+}
+
+func TestEmailDeliveryContextPreservesSMTPTemplateAndSTARTTLS(t *testing.T) {
+	withSMTPSettings(t)
+	withEmailProviderSettings(t, "smtp")
+	server := newFakeSMTPServer(t)
+	t.Cleanup(server.close)
+	SMTPServer, SMTPPort = server.host, server.port
+	SMTPAccount, SMTPFrom, SMTPToken = "sender@example.com", "sender@example.com", "test-password"
+	SMTPSSLEnabled, SMTPStartTLSEnabled, SMTPInsecureSkipVerify = false, true, true
+	SMTPForceAuthLogin = false
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, SendEmailWithTemplateContext(ctx, "Reset", "receiver@example.com", "<p>reset link</p>", "en", "Localized footer"))
+	select {
+	case message := <-server.messages:
+		assert.Contains(t, message, `<html lang="en">`)
+		assert.Contains(t, message, "<p>reset link</p>")
+		assert.Contains(t, message, "Localized footer")
+	case <-ctx.Done():
+		t.Fatal("SMTP server did not receive the message")
+	}
+	select {
+	case command := <-server.startTLSCommands:
+		assert.Equal(t, "STARTTLS", command)
+	default:
+		t.Fatal("SMTP delivery did not use required STARTTLS")
+	}
+}
+
+// Route Resend's fixed public URL to a real loopback HTTP server without changing
+// the production URL or substituting a fake HTTP response.
+type emailLoopbackHTTPTransport struct {
+	baseURL *url.URL
+	base    http.RoundTripper
+}
+
+func (transport emailLoopbackHTTPTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	request = request.Clone(request.Context())
+	request.URL.Scheme, request.URL.Host = transport.baseURL.Scheme, transport.baseURL.Host
+	return transport.base.RoundTrip(request)
+}
+
+func withEmailLoopbackHTTP(t *testing.T, handler http.HandlerFunc) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	baseURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	previous := resendEmailClient
+	resendEmailClient = &http.Client{Transport: emailLoopbackHTTPTransport{baseURL, server.Client().Transport}}
+	t.Cleanup(func() {
+		resendEmailClient.CloseIdleConnections()
+		resendEmailClient = previous
+	})
+}
+
+func TestEmailDeliveryContextStopsResendStalls(t *testing.T) {
+	for _, stage := range []string{"response_headers", "response_body", "cancel"} {
+		t.Run(stage, func(t *testing.T) {
+			withEmailProviderSettings(t, "resend")
+			stalled := make(chan struct{})
+			release := make(chan struct{})
+			withEmailLoopbackHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if stage == "response_body" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"id":"`)
+					w.(http.Flusher).Flush()
+				}
+				close(stalled)
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+			})
+			t.Cleanup(func() { close(release) })
+			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			if stage == "cancel" {
+				cancel()
+				ctx, cancel = context.WithCancel(t.Context())
+			}
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- SendEmailWithContext(ctx, "Reset", "receiver@example.com", "<p>reset link</p>") }()
+			select {
+			case <-stalled:
+			case err := <-result:
+				t.Fatalf("Resend delivery returned before the boundary: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Resend fixture did not receive the request")
+			}
+			want := context.DeadlineExceeded
+			if stage == "cancel" {
+				cancel()
+				want = context.Canceled
+			}
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, want)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Resend delivery did not stop after context completion")
+			}
+		})
+	}
+}
+
+func captureEmailDeliveryErrorLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var log bytes.Buffer
+	LogWriterMu.Lock()
+	previous := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = &log
+	LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		LogWriterMu.Lock()
+		gin.DefaultErrorWriter = previous
+		LogWriterMu.Unlock()
+	})
+	return &log
+}
+
+func TestEmailDeliverySMTPFailureDoesNotLogSecrets(t *testing.T) {
+	withSMTPSettings(t)
+	withEmailProviderSettings(t, "smtp")
+	address, _ := newStalledEmailSMTPServer(t, "quit_rejection")
+	SMTPServer, SMTPPort = "127.0.0.1", mustEmailSMTPPort(t, address)
+	SMTPAccount, SMTPFrom, SMTPToken = "", "sender@example.com", "smtp-password"
+	SMTPSSLEnabled, SMTPStartTLSEnabled = false, false
+	log := captureEmailDeliveryErrorLog(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.Error(t, SendEmailWithContext(ctx, "Reset", "receiver@example.com", "reset-token"))
+	assert.NotEmpty(t, log.String(), "delivery failure still has a diagnostic")
+	for _, secret := range []string{"smtp-password", "receiver@example.com", "reset-token"} {
+		assert.NotContains(t, log.String(), secret)
+	}
+}
+
+func TestEmailDeliveryResendFailureDoesNotLogSecrets(t *testing.T) {
+	withEmailProviderSettings(t, "resend")
+	withEmailLoopbackHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"name":"delivery-test-api-key","message":"receiver@example.com reset-token"}`)
+	})
+	log := captureEmailDeliveryErrorLog(t)
+	err := SendEmailWithContext(t.Context(), "Reset", "receiver@example.com", "reset-token")
+	require.Error(t, err)
+	assert.NotEmpty(t, log.String(), "delivery failure still has a diagnostic")
+	for _, secret := range []string{"delivery-test-api-key", "receiver@example.com", "reset-token"} {
+		assert.NotContains(t, log.String(), secret)
+		assert.NotContains(t, err.Error(), secret)
+	}
 }

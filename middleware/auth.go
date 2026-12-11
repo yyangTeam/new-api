@@ -28,6 +28,7 @@ const (
 	accessTokenLookupContextKey   = "access_token_lookup"
 	accessTokenIdentityContextKey = "access_token_identity"
 	accessTokenSessionRequiredMsg = "a dashboard login session is required"
+	readOnlyRelayTokenContextKey  = "read_only_relay_token"
 )
 
 type dashboardCredentialKind int
@@ -452,6 +453,32 @@ func TokenOrUserAuth() func(c *gin.Context) {
 	}
 }
 
+// IssueRelayToken revalidates the dashboard credential before issuing a key.
+// Route-level scope checks have already run in UserAuth.
+func IssueRelayToken(c *gin.Context, token *model.Token) error {
+	if identity, ok := GetStepUpIdentity(c); ok {
+		return token.IssueForDashboard(identity, "")
+	}
+	lookup := requestAccessTokenLookup(c)
+	if !c.GetBool("use_access_token") || lookup == nil || !lookup.legacy || lookup.user == nil || lookup.err != nil {
+		return model.ErrUserSessionInactive
+	}
+	raw, ok := authorizationToken(c.GetHeader("Authorization"))
+	if !ok || model.AccessTokenFingerprint(raw) != lookup.ref {
+		return model.ErrUserSessionInactive
+	}
+	identity := model.AuthSessionIdentity{UserID: lookup.user.Id, UserAuthVersion: lookup.user.AuthVersion}
+	return token.IssueForDashboard(identity, raw)
+}
+
+// GetReadOnlyRelayToken returns the same token snapshot the bearer middleware
+// authorized, rather than resolving an unverified key again in a handler.
+func GetReadOnlyRelayToken(c *gin.Context) (*model.Token, bool) {
+	value, _ := c.Get(readOnlyRelayTokenContextKey)
+	token, ok := value.(*model.Token)
+	return token, ok
+}
+
 // TokenAuthReadOnly 宽松版本的令牌认证中间件，用于只读查询接口。
 // 只验证令牌 key 是否存在，不检查过期时间和额度。
 // 即使令牌已过期或已耗尽，也允许访问；已禁用的令牌会被拒绝。
@@ -505,9 +532,9 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 			}
 		}
 
-		userCache, err := model.GetUserCache(token.UserId)
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			// A self-deleted account keeps its API keys; they must read as invalid.
+		userCache, err := model.GetRelayTokenOwner(token)
+		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, model.ErrTokenInvalid) {
+			// Deleted owners and pre-restore credentials read as invalid.
 			common.ApiErrorStatus(c, http.StatusUnauthorized, errors.New(common.TranslateMessage(c, i18n.MsgTokenInvalid)))
 			c.Abort()
 			return
@@ -527,6 +554,7 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 		c.Set("id", token.UserId)
 		c.Set("token_id", token.Id)
 		c.Set("token_key", token.Key)
+		c.Set(readOnlyRelayTokenContextKey, token)
 		c.Next()
 	}
 }
@@ -610,9 +638,9 @@ func TokenAuth() func(c *gin.Context) {
 			logger.LogDebug(c, "Client IP %s passed the token IP restrictions check", clientIp)
 		}
 
-		userCache, err := model.GetUserCache(token.UserId)
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			// A self-deleted account keeps its API keys; they must read as invalid.
+		userCache, err := model.GetRelayTokenOwner(token)
+		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, model.ErrTokenInvalid) {
+			// Deleted owners and pre-restore credentials read as invalid.
 			abortWithOpenAiMessage(c, http.StatusUnauthorized, common.TranslateMessage(c, i18n.MsgTokenInvalid))
 			return
 		}

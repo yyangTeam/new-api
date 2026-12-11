@@ -11,31 +11,33 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const userCacheSchemaVersion = 2
+const userCacheSchemaVersion = 3
 
 type UserBase struct {
-	Id             int    `json:"id"`
-	Group          string `json:"group"`
-	Email          string `json:"email"`
-	Quota          int    `json:"quota"`
-	Status         int    `json:"status"`
-	Role           int    `json:"role"`
-	Username       string `json:"username"`
-	Setting        string `json:"setting"`
-	AuthVersion    int64  `json:"-"`
-	CacheSchema    int    `json:"-"`
-	CacheExpiresAt int64  `json:"-"`
-	CacheMAC       string `json:"-"`
+	Id              int    `json:"id"`
+	Group           string `json:"group"`
+	Email           string `json:"email"`
+	Quota           int    `json:"quota"`
+	Status          int    `json:"status"`
+	Role            int    `json:"role"`
+	Username        string `json:"username"`
+	Setting         string `json:"setting"`
+	AuthVersion     int64  `json:"-"`
+	RelayTokenEpoch int64  `json:"-"`
+	CacheSchema     int    `json:"-"`
+	CacheExpiresAt  int64  `json:"-"`
+	CacheMAC        string `json:"-"`
 }
 
 func (user UserBase) cacheMAC() (string, error) {
 	user.Quota = 0
 	return authCacheMAC(getUserCacheKey(user.Id), struct {
-		User           UserBase
-		AuthVersion    int64
-		CacheSchema    int
-		CacheExpiresAt int64
-	}{user, user.AuthVersion, user.CacheSchema, user.CacheExpiresAt})
+		User            UserBase
+		AuthVersion     int64
+		RelayTokenEpoch int64
+		CacheSchema     int
+		CacheExpiresAt  int64
+	}{user, user.AuthVersion, user.RelayTokenEpoch, user.CacheSchema, user.CacheExpiresAt})
 }
 
 func (user *UserBase) WriteContext(c *gin.Context) {
@@ -104,6 +106,40 @@ func GetUserCache(userId int) (*UserBase, error) {
 		return userCache, nil
 	}
 
+	return loadUserCacheFromDB(userId)
+}
+
+// GetRelayTokenOwner checks the token against the durable owner epoch. A
+// replayed Redis snapshot (even with a valid MAC) cannot revive an old key
+// if the cache or its auth-version floor is unavailable or rolled back.
+func GetRelayTokenOwner(token *Token) (*UserBase, error) {
+	if token == nil || token.UserId <= 0 {
+		return nil, ErrTokenInvalid
+	}
+	if cached, err := cacheGetUserBase(token.UserId); err == nil {
+		var owner User
+		if err := DB.Select("id", "status", "auth_version", "relay_token_epoch").First(&owner, token.UserId).Error; err != nil {
+			return nil, err
+		}
+		if owner.RelayTokenEpoch < 0 || token.RelayTokenEpoch != owner.RelayTokenEpoch {
+			return nil, ErrTokenInvalid
+		}
+		if cached.AuthVersion == owner.AuthVersion && cached.RelayTokenEpoch == owner.RelayTokenEpoch && cached.Status == owner.Status {
+			return cached, nil
+		}
+	}
+
+	owner, err := loadUserCacheFromDB(token.UserId)
+	if err != nil {
+		return nil, err
+	}
+	if owner.RelayTokenEpoch < 0 || token.RelayTokenEpoch != owner.RelayTokenEpoch {
+		return nil, ErrTokenInvalid
+	}
+	return owner, nil
+}
+
+func loadUserCacheFromDB(userId int) (*UserBase, error) {
 	// Redis misses and read failures both fall back to the shared database. A
 	// version fence newer than the database is the one exception: allowing that
 	// snapshot would re-authorize a user while a restrictive update is pending.

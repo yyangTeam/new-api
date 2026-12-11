@@ -45,11 +45,16 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
   const [confirmation, setConfirmation] = useState('')
   const security = useAccountSecurity()
   const cancel = security.cancel
+  const confirmationContext = `${props.open}:${security.sessionKey}:${props.username}`
+  const [previousContext, setPreviousContext] = useState(confirmationContext)
+  if (previousContext !== confirmationContext) {
+    setPreviousContext(confirmationContext)
+    setConfirmation('')
+  }
 
   useEffect(() => {
-    setConfirmation('')
     if (!props.open) cancel()
-  }, [props.open, props.username, security.sessionKey, cancel])
+  }, [props.open, cancel])
 
   const handleOpenChange = (open: boolean) => {
     if (!open) {
@@ -82,7 +87,7 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
         onOpenChange={handleOpenChange}
         title={t('Delete Account')}
         desc={t(
-          'This action cannot be undone. This will permanently delete your account and remove all your data from our servers.'
+          'Deleting your account blocks sign-in and revokes access. Some account records and history may be retained.'
         )}
         confirmText={security.pending ? t('Deleting...') : t('Delete Account')}
         destructive
@@ -93,7 +98,9 @@ export function DeleteAccountDialog(props: DeleteAccountDialogProps) {
         <Alert variant='destructive'>
           <AlertTriangle className='size-4' />
           <AlertDescription>
-            {t('Warning: This action is permanent and irreversible!')}
+            {t(
+              'Only eligible accounts can be restored with your approval and administrator support. Recovery is not guaranteed.'
+            )}
           </AlertDescription>
         </Alert>
         <div className='space-y-2'>
