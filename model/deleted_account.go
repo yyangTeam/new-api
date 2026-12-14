@@ -32,8 +32,11 @@ var (
 )
 
 func DeletedAccountRecoveryEnabled() bool {
-	// Only enable after every backend instance enforces the credential epochs.
-	return common.GetEnvOrDefaultBool("DELETED_ACCOUNT_RECOVERY_ENABLED", false) && common.PasswordLoginEnabled
+	// Enabled by default in this fork: deployments are single-instance and
+	// upgrade in place, so the staged-rollout concern (older instances that
+	// do not enforce the credential epochs) does not apply. Set
+	// DELETED_ACCOUNT_RECOVERY_ENABLED=false to disable the ceremony.
+	return common.GetEnvOrDefaultBool("DELETED_ACCOUNT_RECOVERY_ENABLED", true) && common.PasswordLoginEnabled
 }
 
 func (action DeletedAccountAction) Valid() bool {
