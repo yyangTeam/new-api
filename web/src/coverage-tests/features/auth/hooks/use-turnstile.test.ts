@@ -27,7 +27,7 @@ describe('useTurnstile', () => {
     const { result } = renderHook(() => useTurnstile())
 
     expect(result.current.isTurnstileEnabled).toBe(false)
-    expect(result.current.turnstileSiteKey).toBe('')
+    expect(result.current.turnstileProps.siteKey).toBe('')
   })
 
   it('reports turnstile enabled when status has both turnstile_check and turnstile_site_key', () => {
@@ -37,48 +37,64 @@ describe('useTurnstile', () => {
     const { result } = renderHook(() => useTurnstile())
 
     expect(result.current.isTurnstileEnabled).toBe(true)
-    expect(result.current.turnstileSiteKey).toBe('site-key-123')
+    expect(result.current.turnstileProps.siteKey).toBe('site-key-123')
+    // No token verified yet, so the widget is not ready.
+    expect(result.current.turnstileReady).toBe(false)
   })
 
-  it('validates successfully when turnstile is disabled', () => {
+  it('consumes an empty token when turnstile is disabled', () => {
     mockUseStatus.mockReturnValue({ status: {} })
     const { result } = renderHook(() => useTurnstile())
 
-    expect(result.current.validateTurnstile()).toBe(true)
+    expect(result.current.consumeTurnstileToken()).toBe('')
   })
 
-  it('fails validation when turnstile is enabled but token is empty', async () => {
+  it('refuses to consume when turnstile is enabled but token is empty', async () => {
     const { toast } = await import('sonner')
     mockUseStatus.mockReturnValue({
       status: { turnstile_check: true, turnstile_site_key: 'key' },
     })
     const { result } = renderHook(() => useTurnstile())
 
-    expect(result.current.validateTurnstile()).toBe(false)
+    expect(result.current.consumeTurnstileToken()).toBe(null)
     expect(toast.info).toHaveBeenCalled()
   })
 
-  it('passes validation when turnstile is enabled and token is set', () => {
+  it('consumes the verified token and rotates the widget', () => {
     mockUseStatus.mockReturnValue({
       status: { turnstile_check: true, turnstile_site_key: 'key' },
     })
     const { result } = renderHook(() => useTurnstile())
 
     act(() => {
-      result.current.setTurnstileToken('valid-token')
+      result.current.turnstileProps.onVerify('valid-token')
     })
 
-    expect(result.current.validateTurnstile()).toBe(true)
+    let token: string | null = null
+    act(() => {
+      token = result.current.consumeTurnstileToken()
+    })
+    expect(token).toBe('valid-token')
+    expect(result.current.turnstileWidgetKey).toBe(1)
+
+    // The token is cleared after consumption, so a second consume is refused.
+    expect(result.current.consumeTurnstileToken()).toBe(null)
   })
 
-  it('exposes setTurnstileToken to update the token', () => {
-    mockUseStatus.mockReturnValue({ status: {} })
+  it('clears the token when the widget expires', () => {
+    mockUseStatus.mockReturnValue({
+      status: { turnstile_check: true, turnstile_site_key: 'key' },
+    })
     const { result } = renderHook(() => useTurnstile())
 
-    expect(result.current.turnstileToken).toBe('')
     act(() => {
-      result.current.setTurnstileToken('new-token')
+      result.current.turnstileProps.onVerify('new-token')
     })
-    expect(result.current.turnstileToken).toBe('new-token')
+    expect(result.current.turnstileReady).toBe(true)
+
+    act(() => {
+      result.current.turnstileProps.onExpire()
+    })
+    expect(result.current.turnstileReady).toBe(false)
   })
 })

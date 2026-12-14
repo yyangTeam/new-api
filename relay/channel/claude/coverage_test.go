@@ -694,9 +694,9 @@ func TestHandleStreamResponseData_ClaudeFormatMessageStartCapturesModel(t *testi
 		OriginModelName: "orig",
 		RelayFormat:     types.RelayFormatClaude,
 	}
-	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}, ResponseText: strings.Builder{}}
+	s := &Stream{ClaudeResponseInfo: &ClaudeResponseInfo{Usage: &dto.Usage{}, ResponseText: strings.Builder{}}}
 	data := `{"type":"message_start","message":{"id":"msg_x","model":"claude-opus-4-8","usage":{"input_tokens":12,"cache_read_input_tokens":3}}}`
-	apiErr := HandleStreamResponseData(c, info, claudeInfo, data)
+	apiErr := s.HandleData(c, info, data)
 	require.Nil(t, apiErr)
 	// message_start must override UpstreamModelName with the upstream-reported model.
 	assert.Equal(t, "claude-opus-4-8", info.UpstreamModelName)
@@ -718,9 +718,10 @@ func TestHandleStreamResponseData_ClaudeFormatMessageDeltaPatchesUsage(t *testin
 		PromptTokens:        100,
 		PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 30, CachedCreationTokens: 50},
 	}}
+	s := &Stream{ClaudeResponseInfo: claudeInfo}
 	// Bedrock-style delta: only output_tokens, missing input/cache fields.
 	data := `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":200}}`
-	apiErr := HandleStreamResponseData(c, info, claudeInfo, data)
+	apiErr := s.HandleData(c, info, data)
 	require.Nil(t, apiErr)
 	assert.True(t, claudeInfo.Done)
 	assert.Equal(t, 200, claudeInfo.Usage.CompletionTokens)
@@ -733,8 +734,8 @@ func TestHandleStreamResponseData_InvalidJSONReturnsError(t *testing.T) {
 		OriginModelName: "m",
 		RelayFormat:     types.RelayFormatClaude,
 	}
-	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
-	apiErr := HandleStreamResponseData(c, info, claudeInfo, `{not valid json`)
+	s := &Stream{ClaudeResponseInfo: &ClaudeResponseInfo{Usage: &dto.Usage{}}}
+	apiErr := s.HandleData(c, info, `{not valid json`)
 	require.NotNil(t, apiErr)
 	// BadResponseBody is the documented error code for unparseable upstream bodies.
 	assert.Equal(t, types.ErrorCodeBadResponseBody, apiErr.GetErrorCode())
@@ -747,9 +748,9 @@ func TestHandleStreamResponseData_ClaudeErrorReturnsError(t *testing.T) {
 		OriginModelName: "m",
 		RelayFormat:     types.RelayFormatClaude,
 	}
-	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+	s := &Stream{ClaudeResponseInfo: &ClaudeResponseInfo{Usage: &dto.Usage{}}}
 	data := `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`
-	apiErr := HandleStreamResponseData(c, info, claudeInfo, data)
+	apiErr := s.HandleData(c, info, data)
 	require.NotNil(t, apiErr)
 }
 
@@ -760,10 +761,10 @@ func TestHandleStreamResponseData_RefusalMarksContext(t *testing.T) {
 		OriginModelName: "m",
 		RelayFormat:     types.RelayFormatClaude,
 	}
-	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+	s := &Stream{ClaudeResponseInfo: &ClaudeResponseInfo{Usage: &dto.Usage{}}}
 	// message_delta with a refusal stop_reason.
 	data := `{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":1}}`
-	apiErr := HandleStreamResponseData(c, info, claudeInfo, data)
+	apiErr := s.HandleData(c, info, data)
 	require.Nil(t, apiErr)
 	_, ok := common.GetContextKey(c, constant.ContextKeyAdminRejectReason)
 	assert.True(t, ok)
@@ -778,11 +779,11 @@ func TestHandleStreamResponseData_OpenAIFormatConvertsChunk(t *testing.T) {
 		OriginModelName: "m",
 		RelayFormat:     types.RelayFormatOpenAI,
 	}
-	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}, ResponseText: strings.Builder{}}
+	s := &Stream{ClaudeResponseInfo: &ClaudeResponseInfo{Usage: &dto.Usage{}, ResponseText: strings.Builder{}}}
 	data := `{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}`
-	apiErr := HandleStreamResponseData(c, info, claudeInfo, data)
+	apiErr := s.HandleData(c, info, data)
 	require.Nil(t, apiErr)
-	assert.Equal(t, "hi", claudeInfo.ResponseText.String())
+	assert.Equal(t, "hi", s.ClaudeResponseInfo.ResponseText.String())
 }
 
 func TestHandleStreamResponseData_OpenAIFormatReturnsNilWhenFormatterDeclines(t *testing.T) {
@@ -794,8 +795,8 @@ func TestHandleStreamResponseData_OpenAIFormatReturnsNilWhenFormatterDeclines(t 
 		OriginModelName: "m",
 		RelayFormat:     types.RelayFormatOpenAI,
 	}
-	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}, ResponseText: strings.Builder{}}
-	apiErr := HandleStreamResponseData(c, info, claudeInfo, `{"type":"message_stop"}`)
+	s := &Stream{ClaudeResponseInfo: &ClaudeResponseInfo{Usage: &dto.Usage{}, ResponseText: strings.Builder{}}}
+	apiErr := s.HandleData(c, info, `{"type":"message_stop"}`)
 	require.Nil(t, apiErr)
 }
 
@@ -819,7 +820,8 @@ func TestHandleStreamFinalResponse_ClaudeFormatSetsSemanticAndBilling(t *testing
 		},
 		Done: true,
 	}
-	HandleStreamFinalResponse(c, info, claudeInfo)
+	s := &Stream{ClaudeResponseInfo: claudeInfo}
+	s.Finish(c, info, nil)
 	assert.Equal(t, "anthropic", claudeInfo.Usage.UsageSemantic)
 	assert.Equal(t, 10, claudeInfo.Usage.PromptTokens)
 	assert.Equal(t, 5, claudeInfo.Usage.CompletionTokens)
@@ -848,7 +850,8 @@ func TestHandleStreamFinalResponse_IncompleteUsageTriggersFallback(t *testing.T)
 		},
 		Done: true,
 	}
-	HandleStreamFinalResponse(c, info, claudeInfo)
+	s := &Stream{ClaudeResponseInfo: claudeInfo}
+	s.Finish(c, info, nil)
 	assert.Equal(t, "anthropic", claudeInfo.Usage.UsageSemantic)
 	// The fallback must populate CompletionTokens (>0) and recompute TotalTokens.
 	assert.Greater(t, claudeInfo.Usage.CompletionTokens, 0)
@@ -874,7 +877,8 @@ func TestHandleStreamFinalResponse_OpenAIFormatEmitsUsageWhenRequested(t *testin
 		Done: true,
 	}
 	require.NotPanics(t, func() {
-		HandleStreamFinalResponse(c, info, claudeInfo)
+		s := &Stream{ClaudeResponseInfo: claudeInfo}
+		s.Finish(c, info, nil)
 	})
 	// The final usage chunk must have been written to the recorder as SSE data.
 	body := recorderBody(c)
@@ -895,7 +899,8 @@ func TestHandleStreamFinalResponse_OpenAIFormatSkipsUsageWhenNotRequested(t *tes
 		Done:  true,
 	}
 	require.NotPanics(t, func() {
-		HandleStreamFinalResponse(c, info, claudeInfo)
+		s := &Stream{ClaudeResponseInfo: claudeInfo}
+		s.Finish(c, info, nil)
 	})
 	body := recorderBody(c)
 	// Only the [DONE] terminator is emitted; no usage chunk.

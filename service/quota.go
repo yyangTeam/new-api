@@ -486,19 +486,34 @@ func postConsumeQuotaWithResult(relayInfo *relaycommon.RelayInfo, quota int, pre
 }
 
 func checkAndSendQuotaNotify(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQuota int) {
+	if relayInfo == nil {
+		return
+	}
+	userSetting := relayInfo.UserSetting
+	threshold, on := quotaReminderThreshold(userSetting)
+	if !on {
+		return
+	}
 	gopool.Go(func() {
-		userSetting := relayInfo.UserSetting
-		// UserQuota is the balance before this request; quota plus
-		// preConsumedQuota is what the request finally cost.
-		balanceAfter := relayInfo.UserQuota - (quota + preConsumedQuota)
-		if !quotaReminderDue(userSetting, int64(relayInfo.UserQuota), int64(balanceAfter)) {
+		// With a configured cooldown a refund must not earn a reminder;
+		// without one the latch keeps refunds silent on its own.
+		if userSetting.NotifyCooldownMinutes > 0 && (quota+preConsumedQuota) <= 0 {
+			return
+		}
+		balanceAfter, due := walletQuotaReminderDue(userSetting, relayInfo.UserId, threshold)
+		if !due {
 			return
 		}
 		lang := userSetting.Language
 		prompt := i18n.Translate(lang, i18n.MsgNotifyQuotaLowTitle)
 		content, values := quotaNotifyContent(lang, userSetting.NotifyType, prompt, logger.FormatQuota(balanceAfter))
-		err := NotifyUser(relayInfo.UserId, relayInfo.UserEmail, relayInfo.UserSetting, dto.NewNotify(dto.NotifyTypeQuotaExceed, prompt, content, values))
+		err := NotifyUser(relayInfo.UserId, relayInfo.UserEmail, userSetting, dto.NewNotify(dto.NotifyTypeQuotaExceed, prompt, content, values))
 		if err != nil {
+			if userSetting.NotifyCooldownMinutes == 0 && !errors.Is(err, errNotificationLimitExceeded) {
+				if clearErr := model.ClearWalletQuotaReminder(relayInfo.UserId); clearErr != nil {
+					common.SysLog(common.LogText("failed to clear the quota reminder mark of user %d: %s", relayInfo.UserId, clearErr.Error()))
+				}
+			}
 			common.SysError(common.LogText("failed to send quota notify to user %d: %s", relayInfo.UserId, err.Error()))
 		}
 	})
@@ -530,25 +545,60 @@ func checkAndSendSubscriptionQuotaNotify(relayInfo *relaycommon.RelayInfo) {
 	})
 }
 
-// quotaReminderDue reports whether a wallet or subscription charge earns a
-// low-balance reminder. A configured cooldown permits reminders for continued
-// spending below the threshold; NotifyUser applies that cooldown. Without a
-// configured cooldown, only the charge that crosses the threshold reminds.
+// walletQuotaReminderDue checks the settled wallet balance against threshold
+// and claims the per-drop reminder latch on the first settlement below the
+// line. Checking the settled balance instead of subtracting one request's cost
+// from RelayInfo.UserQuota catches concurrent requests that cross the
+// threshold together while still reminding once per drop. A user-configured
+// cooldown bypasses the latch: reminders may recur while the balance stays
+// below the threshold, and NotifyUser applies that cooldown.
+func walletQuotaReminderDue(userSetting dto.UserSetting, userId int, threshold float64) (int, bool) {
+	balance, err := model.GetSettledUserQuota(userId)
+	if err != nil {
+		common.SysError(common.LogText("failed to read the balance for the quota reminder of user %d: %s", userId, err.Error()))
+		return 0, false
+	}
+	if userSetting.NotifyCooldownMinutes > 0 {
+		return balance, float64(balance) < threshold
+	}
+	due, err := model.ClaimWalletQuotaReminder(userId, float64(balance) < threshold)
+	if err != nil {
+		common.SysError(common.LogText("failed to record the quota reminder of user %d: %s", userId, err.Error()))
+		return balance, false
+	}
+	return balance, due
+}
+
+// quotaReminderDue reports whether a charge that moved a subscription balance
+// from before to after earns a low-balance reminder. The site and the user
+// must both have reminders on, and the charge must cross the user's threshold,
+// or the site default when the user set none. A balance already below the
+// threshold earns nothing more until a top-up lifts it back above, so a user
+// gets one reminder per drop — unless the user configured a notification
+// cooldown, which permits reminders for continued spending below the
+// threshold; NotifyUser applies that cooldown.
 func quotaReminderDue(userSetting dto.UserSetting, before int64, after int64) bool {
-	if !common.QuotaRemindEnabled {
+	threshold, on := quotaReminderThreshold(userSetting)
+	if !on || after >= before || float64(after) >= threshold {
 		return false
 	}
+	return userSetting.NotifyCooldownMinutes > 0 || float64(before) >= threshold
+}
+
+// quotaReminderThreshold returns the active reminder threshold for a user and
+// whether low-balance reminders are enabled by both the site and the user.
+func quotaReminderThreshold(userSetting dto.UserSetting) (float64, bool) {
+	if !common.QuotaRemindEnabled {
+		return 0, false
+	}
 	if userSetting.QuotaWarningEnabled != nil && !*userSetting.QuotaWarningEnabled {
-		return false
+		return 0, false
 	}
 	threshold := float64(common.QuotaRemindThreshold)
 	if userSetting.QuotaWarningThreshold != 0 {
 		threshold = userSetting.QuotaWarningThreshold
 	}
-	if after >= before || float64(after) >= threshold {
-		return false
-	}
-	return userSetting.NotifyCooldownMinutes > 0 || float64(before) >= threshold
+	return threshold, true
 }
 
 // quotaNotifyContent renders a low-quota notice in the user's saved language.

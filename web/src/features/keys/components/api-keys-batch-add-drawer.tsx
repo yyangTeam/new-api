@@ -195,7 +195,7 @@ export function ApiKeysBatchAddDrawer({
 
   const { data: modelsData } = useQuery({
     queryKey: ['user-models'],
-    queryFn: getUserModels,
+    queryFn: () => getUserModels(),
     enabled: open,
     staleTime: 0,
   })

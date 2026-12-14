@@ -291,11 +291,11 @@ func TestIntegration_TokenCRUD(t *testing.T) {
 
 	// --- Create token ---
 	createBody, err := common.Marshal(map[string]any{
-		"name":           "integration-token",
-		"expired_time":   -1,
-		"remain_quota":   50000,
+		"name":            "integration-token",
+		"expired_time":    -1,
+		"remain_quota":    50000,
 		"unlimited_quota": true,
-		"group":          "default",
+		"group":           "default",
 	})
 	require.NoError(t, err)
 

@@ -26,7 +26,7 @@ describe('Turnstile', () => {
 
   test('calls window.turnstile.render when available', () => {
     const mockRender = vi.fn()
-    window.turnstile = { render: mockRender }
+    window.turnstile = { render: mockRender, remove: vi.fn() }
 
     const onVerify = vi.fn()
     render(<Turnstile siteKey='my-key' onVerify={onVerify} />)

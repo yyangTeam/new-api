@@ -18,6 +18,9 @@ vi.mock('sonner', () => ({
   },
 }))
 
+// Turnstile disabled: the consumer hands out an empty token, which passes.
+const noTurnstile = () => ''
+
 describe('useEmailVerification', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -25,7 +28,9 @@ describe('useEmailVerification', () => {
   })
 
   it('returns initial state with isSending false and isActive false', () => {
-    const { result } = renderHook(() => useEmailVerification())
+    const { result } = renderHook(() =>
+      useEmailVerification(noTurnstile)
+    )
 
     expect(result.current.isSending).toBe(false)
     expect(result.current.isActive).toBe(false)
@@ -33,7 +38,9 @@ describe('useEmailVerification', () => {
 
   it('shows error when email is empty', async () => {
     const { toast } = await import('sonner')
-    const { result } = renderHook(() => useEmailVerification())
+    const { result } = renderHook(() =>
+      useEmailVerification(noTurnstile)
+    )
 
     let returnValue: boolean | undefined
     await act(async () => {
@@ -48,7 +55,9 @@ describe('useEmailVerification', () => {
   it('calls sendEmailVerification and starts countdown on success', async () => {
     const { toast } = await import('sonner')
     mockSendEmailVerification.mockResolvedValue({ success: true })
-    const { result } = renderHook(() => useEmailVerification())
+    const { result } = renderHook(() =>
+      useEmailVerification(noTurnstile)
+    )
 
     let returnValue: boolean | undefined
     await act(async () => {
@@ -58,7 +67,7 @@ describe('useEmailVerification', () => {
     expect(returnValue).toBe(true)
     expect(mockSendEmailVerification).toHaveBeenCalledWith(
       'user@example.com',
-      undefined
+      ''
     )
     expect(toast.success).toHaveBeenCalled()
     expect(result.current.isActive).toBe(true)
@@ -70,7 +79,9 @@ describe('useEmailVerification', () => {
       success: false,
       message: 'Rate limited',
     })
-    const { result } = renderHook(() => useEmailVerification())
+    const { result } = renderHook(() =>
+      useEmailVerification(noTurnstile)
+    )
 
     let returnValue: boolean | undefined
     await act(async () => {
@@ -81,10 +92,10 @@ describe('useEmailVerification', () => {
     expect(toast.error).toHaveBeenCalledWith('Rate limited')
   })
 
-  it('returns false when validateTurnstile fails', async () => {
-    const validateTurnstile = vi.fn().mockReturnValue(false)
+  it('returns false when the turnstile token is not ready', async () => {
+    const consumeTurnstileToken = vi.fn().mockReturnValue(null)
     const { result } = renderHook(() =>
-      useEmailVerification({ validateTurnstile })
+      useEmailVerification(consumeTurnstileToken)
     )
 
     let returnValue: boolean | undefined
@@ -96,13 +107,10 @@ describe('useEmailVerification', () => {
     expect(mockSendEmailVerification).not.toHaveBeenCalled()
   })
 
-  it('passes turnstileToken to sendEmailVerification', async () => {
+  it('passes the consumed turnstileToken to sendEmailVerification', async () => {
     mockSendEmailVerification.mockResolvedValue({ success: true })
     const { result } = renderHook(() =>
-      useEmailVerification({
-        turnstileToken: 'token-abc',
-        validateTurnstile: () => true,
-      })
+      useEmailVerification(() => 'token-abc')
     )
 
     await act(async () => {
@@ -117,7 +125,9 @@ describe('useEmailVerification', () => {
 
   it('handles API exception gracefully', async () => {
     mockSendEmailVerification.mockRejectedValue(new Error('Network error'))
-    const { result } = renderHook(() => useEmailVerification())
+    const { result } = renderHook(() =>
+      useEmailVerification(noTurnstile)
+    )
 
     let returnValue: boolean | undefined
     await act(async () => {
