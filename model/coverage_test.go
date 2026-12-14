@@ -3838,3 +3838,22 @@ func TestInviterRebateAdminClawback(t *testing.T) {
 	_, err = AdminClawbackInviterRebate(666666)
 	require.ErrorIs(t, err, ErrInviterRebateRowNotFound)
 }
+
+// TestDeletedAccountRecoveryDefaultEnabled: fork 默认开启删除账号恢复——
+// 环境变量未设置时启用；显式 false 关闭；密码登录关闭时恒为关。
+func TestDeletedAccountRecoveryDefaultEnabled(t *testing.T) {
+	prev := common.PasswordLoginEnabled
+	defer func() { common.PasswordLoginEnabled = prev }()
+
+	t.Setenv("DELETED_ACCOUNT_RECOVERY_ENABLED", "")
+	assert.True(t, DeletedAccountRecoveryEnabled())
+
+	t.Setenv("DELETED_ACCOUNT_RECOVERY_ENABLED", "false")
+	assert.False(t, DeletedAccountRecoveryEnabled())
+
+	t.Setenv("DELETED_ACCOUNT_RECOVERY_ENABLED", "true")
+	common.PasswordLoginEnabled = false
+	assert.False(t, DeletedAccountRecoveryEnabled(), "recovery must stay off when password login is disabled")
+	common.PasswordLoginEnabled = true
+	assert.True(t, DeletedAccountRecoveryEnabled())
+}
