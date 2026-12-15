@@ -31,6 +31,13 @@ vi.mock('@/features/auth/forgot-password/components/forgot-password-form', () =>
     }),
 }))
 
+vi.mock('@/hooks/use-status', () => ({
+  useStatus: () => ({
+    status: { password_login_enabled: true },
+    loading: false,
+  }),
+}))
+
 describe('ForgotPassword', () => {
   it('renders within AuthLayout', () => {
     render(React.createElement(ForgotPassword))

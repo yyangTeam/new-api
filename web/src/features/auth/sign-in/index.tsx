@@ -54,6 +54,18 @@ export function SignIn() {
 
         <UserAuthForm redirectTo={redirect} />
 
+        {(status?.deleted_account_recovery_enabled ??
+          status?.data?.deleted_account_recovery_enabled) === true && (
+          <p className='text-muted-foreground text-center text-sm'>
+            <Link
+              to='/deleted-account'
+              className='hover:text-primary font-medium underline underline-offset-4'
+            >
+              {t('Deleted account recovery')}
+            </Link>
+          </p>
+        )}
+
         <TermsFooter
           variant='sign-in'
           status={status}

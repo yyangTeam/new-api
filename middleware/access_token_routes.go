@@ -64,6 +64,10 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/verify/methods":             accessTokenAnyRule,
 	"POST /api/verify":                    accessTokenAnyRule,
 
+	// Claimant requests use a one-time case code, never dashboard token grants.
+	"POST /api/user/deleted-account/confirm":       accessTokenSessionRule,
+	"POST /api/user/deleted-account/confirm-email": accessTokenSessionRule,
+
 	// router/api-router.go: /api/user (self)
 	"GET /api/user/sessions":                       accessTokenSessionRule,
 	"DELETE /api/user/sessions/:sid":               accessTokenSessionRule,
@@ -119,6 +123,9 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/user/:id/oauth/bindings":                 accessTokenScopeRule("user:read"),
 	"DELETE /api/user/:id/oauth/bindings/:provider_id": accessTokenScopeRule("user:write"),
 	"DELETE /api/user/:id/bindings/:binding_type":      accessTokenScopeRule("user:write"),
+	"GET /api/user/:id/deleted-account":                accessTokenSessionRule,
+	"POST /api/user/:id/deleted-account":               accessTokenSessionRule,
+	"POST /api/user/:id/deleted-account/complete":      accessTokenSessionRule,
 	"GET /api/user/:id":                                accessTokenScopeRule("user:read"),
 	"POST /api/user/":                                  accessTokenScopeRule("user:write"),
 	"POST /api/user/manage":                            accessTokenScopeRule("user:write"),
@@ -150,14 +157,14 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/subscription/admin/user_subscriptions/:id":          accessTokenScopeRule("billing:write"),
 
 	// router/api-router.go: /api/inviter_rebate (admin + user self)
-	"GET /api/inviter_rebate/rankings":           accessTokenScopeRule("billing:read"),
-	"GET /api/inviter_rebate/ledger":             accessTokenScopeRule("billing:read"),
-	"GET /api/inviter_rebate/ledger/summary":     accessTokenScopeRule("billing:read"),
+	"GET /api/inviter_rebate/rankings":             accessTokenScopeRule("billing:read"),
+	"GET /api/inviter_rebate/ledger":               accessTokenScopeRule("billing:read"),
+	"GET /api/inviter_rebate/ledger/summary":       accessTokenScopeRule("billing:read"),
 	"POST /api/inviter_rebate/ledger/:id/void":     accessTokenScopeRule("billing:write"),
 	"POST /api/inviter_rebate/ledger/:id/release":  accessTokenScopeRule("billing:write"),
 	"POST /api/inviter_rebate/ledger/:id/clawback": accessTokenScopeRule("billing:write"),
-	"GET /api/inviter_rebate/my_summary":          accessTokenScopeRule("wallet:read"),
-	"GET /api/inviter_rebate/my_invitees":         accessTokenScopeRule("wallet:read"),
+	"GET /api/inviter_rebate/my_summary":           accessTokenScopeRule("wallet:read"),
+	"GET /api/inviter_rebate/my_invitees":          accessTokenScopeRule("wallet:read"),
 
 	// router/api-router.go: /api/option
 	"GET /api/option/":                                           accessTokenScopeRule("option:read"),

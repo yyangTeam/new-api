@@ -97,6 +97,7 @@ describe('usage-logs/constants', () => {
       expect(LOG_TYPE_FILTERS[0]).toEqual({
         label: 'All Types',
         value: LOG_TYPE_ALL_VALUE,
+        deprecated: false,
       })
     })
 

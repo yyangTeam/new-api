@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
@@ -10,6 +11,14 @@ import (
 	"strings"
 	"time"
 )
+
+func generateMessageID(from string) (string, error) {
+	_, domain, ok := strings.Cut(from, "@")
+	if !ok {
+		return "", fmt.Errorf("invalid SMTP account")
+	}
+	return fmt.Sprintf("<%d.%s@%s>", time.Now().UnixNano(), GetRandomString(12), domain), nil
+}
 
 // A delivery must use the same server, TLS policy and credentials throughout,
 // even if the administrator edits the mail settings during the handshake.
@@ -39,14 +48,6 @@ func smtpSettingsSnapshot() smtpSettings {
 		insecureSkipVerify: SMTPInsecureSkipVerify,
 		forceLogin:         SMTPForceAuthLogin,
 	}
-}
-
-func generateMessageID(from string) (string, error) {
-	_, domain, ok := strings.Cut(from, "@")
-	if !ok {
-		return "", fmt.Errorf("invalid SMTP account")
-	}
-	return fmt.Sprintf("<%d.%s@%s>", time.Now().UnixNano(), GetRandomString(12), domain), nil
 }
 
 func (s smtpSettings) newClient(addr string) (*smtp.Client, error) {
@@ -79,6 +80,87 @@ func (s smtpSettings) newClient(addr string) (*smtp.Client, error) {
 			return nil, fmt.Errorf("SMTP server does not support STARTTLS")
 		}
 		if err := client.StartTLS(config); err != nil {
+			_ = client.Close()
+			return nil, err
+		}
+	}
+	return client, nil
+}
+
+func getSMTPAuth() smtp.Auth {
+	return AutoSMTPAuth(SMTPAccount, SMTPToken)
+}
+
+func shouldAuthenticateSMTP() bool {
+	return SMTPAccount != "" && SMTPToken != ""
+}
+
+func smtpTLSConfig() *tls.Config {
+	return &tls.Config{
+		ServerName:         SMTPServer,
+		InsecureSkipVerify: SMTPInsecureSkipVerify, // #nosec G402 -- admin-controlled SMTP compatibility option.
+	}
+}
+
+const emailDeliveryTimeout = 20 * time.Second
+
+// smtpContextConn keeps cancellation active for the entire SMTP conversation,
+// including the greeting, STARTTLS, AUTH, DATA and QUIT. Closing the client
+// releases both the cancellation callback and the delivery timer.
+type smtpContextConn struct {
+	net.Conn
+	cancel     context.CancelFunc
+	stopCancel func() bool
+}
+
+func (conn *smtpContextConn) Close() error {
+	conn.stopCancel()
+	err := conn.Conn.Close()
+	conn.cancel()
+	return err
+}
+
+func newSMTPClient(addr string) (*smtp.Client, error) {
+	return newSMTPClientWithContext(context.Background(), addr)
+}
+
+func newSMTPClientWithContext(ctx context.Context, addr string) (*smtp.Client, error) {
+	ctx, cancel := context.WithTimeout(ctx, emailDeliveryTimeout)
+	rawConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	conn := &smtpContextConn{Conn: rawConn, cancel: cancel}
+	conn.stopCancel = context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+	// One absolute deadline bounds both reads and writes, including TLS I/O.
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	var transport net.Conn = conn
+	implicitTLS := SMTPSSLEnabled || (SMTPPort == 465 && !SMTPStartTLSEnabled)
+	if implicitTLS {
+		tlsConn := tls.Client(conn, smtpTLSConfig())
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		transport = tlsConn
+	}
+	client, err := smtp.NewClient(transport, SMTPServer)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if !implicitTLS && SMTPStartTLSEnabled {
+		startTLSSupported, _ := client.Extension("STARTTLS")
+		if !startTLSSupported {
+			_ = client.Close()
+			return nil, fmt.Errorf("SMTP server does not support STARTTLS")
+		}
+		if err := client.StartTLS(smtpTLSConfig()); err != nil {
 			_ = client.Close()
 			return nil, err
 		}
@@ -129,40 +211,68 @@ func wrapEmailTemplate(body, lang, footer string) string {
 }
 
 func SendEmail(subject string, receiver string, content string) error {
-	return sendEmail(subject, receiver, content, false)
+	return SendEmailWithContext(context.Background(), subject, receiver, content)
+}
+
+// SendEmailWithContext bounds delivery to 20 seconds or the caller's earlier
+// deadline and interrupts active network I/O when the caller cancels.
+func SendEmailWithContext(ctx context.Context, subject, receiver, content string) error {
+	return sendEmail(ctx, subject, receiver, content, false)
 }
 
 // SendEmailWithTemplate sends the supplied body in the site's styled HTML
 // template. The caller supplies the recipient's resolved language and footer.
 func SendEmailWithTemplate(subject, receiver, content, lang, footer string) error {
-	return sendEmail(subject, receiver, wrapEmailTemplate(content, lang, footer), true)
+	return SendEmailWithTemplateContext(context.Background(), subject, receiver, content, lang, footer)
 }
 
-func sendEmail(subject, receiver, content string, templated bool) error {
+// SendEmailWithTemplateContext is the context-aware version of SendEmailWithTemplate.
+func SendEmailWithTemplateContext(ctx context.Context, subject, receiver, content, lang, footer string) error {
+	return sendEmail(ctx, subject, receiver, wrapEmailTemplate(content, lang, footer), true)
+}
+
+func sendEmail(ctx context.Context, subject, receiver, content string, templated bool) (err error) {
+	ctx, cancel := context.WithTimeout(ctx, emailDeliveryTimeout)
+	defer cancel()
+	defer func() {
+		if err == nil {
+			return
+		}
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			// A socket deadline may fire just before the context timer does.
+			err = context.DeadlineExceeded
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	OptionMapRWMutex.RLock()
 	provider := OptionMap["EmailProvider"]
 	resendKey := OptionMap["ResendApiKey"]
 	resendFrom := OptionMap["ResendFrom"]
-	systemName := SystemName
 	OptionMapRWMutex.RUnlock()
 	// One selector controls delivery. Never fall back to a second provider:
 	// a failed response does not prove that the first provider did not send.
 	switch provider {
 	case "resend":
-		return sendResendEmail(resendKey, resendFrom, systemName, subject, receiver, content)
+		return sendResendEmailWithContext(ctx, resendKey, resendFrom, subject, receiver, content)
 	case "", "smtp": // Preserve existing installations without a selector.
 	default:
 		return NewMessage("Email sending method must be SMTP or Resend")
 	}
-	settings := smtpSettingsSnapshot()
-	if settings.from == "" { // for compatibility
-		settings.from = settings.username
+	// The fallback sender stays request-local: concurrent deliveries must not
+	// write the fallback back into the shared global settings.
+	from := SMTPFrom
+	if from == "" { // for compatibility
+		from = SMTPAccount
 	}
-	id, err := generateMessageID(settings.from)
-	if err != nil {
-		return err
+	id, err2 := generateMessageID(from)
+	if err2 != nil {
+		return err2
 	}
-	if settings.server == "" && settings.username == "" {
+	if SMTPServer == "" && SMTPAccount == "" {
 		return NewMessage("SMTP server is not configured")
 	}
 	if !templated {
@@ -175,22 +285,24 @@ func sendEmail(subject, receiver, content string, templated bool) error {
 		"Date: %s\r\n"+
 		"Message-ID: %s\r\n"+
 		"Content-Type: text/html; charset=UTF-8\r\n\r\n%s\r\n",
-		receiver, systemName, settings.from, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
-	addr := fmt.Sprintf("%s:%d", settings.server, settings.port)
-	client, err := settings.newClient(addr)
+		receiver, SystemName, from, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
+	auth := getSMTPAuth()
+	addr := fmt.Sprintf("%s:%d", SMTPServer, SMTPPort)
+	to := strings.Split(receiver, ";")
+	client, err := newSMTPClientWithContext(ctx, addr)
 	if err != nil {
 		return err
 	}
 	defer client.Close()
-	if settings.username != "" && settings.password != "" {
-		if err = client.Auth(&smtpAutoAuth{smtpSettings: settings}); err != nil {
+	if shouldAuthenticateSMTP() {
+		if err = client.Auth(auth); err != nil {
 			return err
 		}
 	}
-	if err = client.Mail(settings.from); err != nil {
+	if err = client.Mail(from); err != nil {
 		return err
 	}
-	for receiver := range strings.SplitSeq(receiver, ";") {
+	for _, receiver := range to {
 		if err = client.Rcpt(receiver); err != nil {
 			return err
 		}
@@ -209,7 +321,8 @@ func sendEmail(subject, receiver, content string, templated bool) error {
 	}
 	err = client.Quit()
 	if err != nil {
-		SysError(LogText("failed to send email to %s: %v", receiver, err))
+		// SMTP replies can echo recipients, credentials or message content.
+		SysError(LogText("SMTP email delivery failed"))
 	}
 	return err
 }

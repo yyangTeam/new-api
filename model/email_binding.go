@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"math"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -138,7 +139,7 @@ func CompleteEmailBinding(identity AuthSessionIdentity, token, email, newCode, o
 		if err := ensureEmailAvailableWithTx(tx, state.Email, identity.UserID); err != nil {
 			return err
 		}
-		if err := tx.Model(&User{}).Where("id = ?", identity.UserID).Update("email", state.Email).Error; err != nil {
+		if err := updateActiveUserEmailWithTx(tx, identity.UserID, state.Email); err != nil {
 			return err
 		}
 		return tx.Model(flow).Update("consumed_at", time.Now()).Error
@@ -183,6 +184,25 @@ func lockEmailBindingWithTx(tx *gorm.DB, identity AuthSessionIdentity, token str
 		return nil, nil, ErrEmailBindingLocked
 	}
 	return &flow, &state, nil
+}
+
+// updateActiveUserEmailWithTx is the only writer for an existing active
+// account's email. Password recovery checks this generation even when an
+// address is removed and later bound again to the same account.
+func updateActiveUserEmailWithTx(tx *gorm.DB, userID int, email string) error {
+	var user User
+	if err := lockForUpdate(tx).Select("id", "email", "email_binding_version").First(&user, userID).Error; err != nil {
+		return err
+	}
+	if user.Email == email {
+		return nil
+	}
+	if user.EmailBindingVersion == math.MaxInt64 {
+		return ErrAuthFlowInvalid
+	}
+	return tx.Model(&user).Updates(map[string]any{
+		"email": email, "email_binding_version": user.EmailBindingVersion + 1,
+	}).Error
 }
 
 func validateEmailBindingAccountWithTx(tx *gorm.DB, identity AuthSessionIdentity, state *EmailBindingState) error {

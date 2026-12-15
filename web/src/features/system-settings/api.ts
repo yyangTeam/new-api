@@ -34,8 +34,12 @@ import type {
   UpstreamRatiosResponse,
 } from './types'
 
-export async function getSystemOptions() {
-  const res = await api.get<SystemOptionsResponse>('/api/option/')
+export async function getSystemOptions(signal?: AbortSignal) {
+  // React Query deduplicates reads and must be able to replace a stale read after a save.
+  const res = await api.get<SystemOptionsResponse>('/api/option/', {
+    signal,
+    disableDuplicate: true,
+  })
   return res.data
 }
 

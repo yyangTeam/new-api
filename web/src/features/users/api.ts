@@ -21,17 +21,28 @@ import type { AxiosRequestConfig } from 'axios'
 import type { PermissionCatalog } from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
 import type { CustomOAuthBinding } from '@/lib/oauth'
-import { requireServerSuccess } from '@/lib/server-error-message'
+import {
+  AuthOperationError,
+  authRequestOptions,
+} from '@/lib/secure-verification'
+import {
+  getServerErrorMessageKey,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 
-import type {
-  User,
-  GetUsersParams,
-  GetUsersResponse,
-  SearchUsersParams,
-  UserFormData,
-  ManageUserAction,
-  ManageUserQuotaPayload,
-  ApiResponse,
+import {
+  deletedAccountCasesSchema,
+  type DeletedAccountCases,
+  type OpenDeletedAccountCase,
+  type CompleteDeletedAccountCase,
+  type User,
+  type GetUsersParams,
+  type GetUsersResponse,
+  type SearchUsersParams,
+  type UserFormData,
+  type ManageUserAction,
+  type ManageUserQuotaPayload,
+  type ApiResponse,
 } from './types'
 
 // A step-up proof is single-use, so the request carrying it must never be
@@ -220,6 +231,94 @@ export async function getPermissionCatalog(): Promise<PermissionCatalog> {
     resources: res.data?.data?.resources ?? [],
     roles: res.data?.data?.roles ?? [],
   }
+}
+
+// ============================================================================
+// Deleted Account Case APIs
+// ============================================================================
+
+const deletedAccountWriteOptions = {
+  ...authRequestOptions,
+  singleUseAuthorization: true,
+}
+
+function deletedAccountCaseError(error?: unknown): AuthOperationError {
+  // Keep known error codes, but never retain request headers or response text
+  // that could include the proof or the one-time confirmation code.
+  const key = getServerErrorMessageKey(error)
+  return new AuthOperationError(
+    typeof key === 'string'
+      ? key
+      : 'Deleted account verification is unavailable or expired.'
+  )
+}
+
+export async function getDeletedAccountCases(
+  userId: number,
+  signal: AbortSignal
+): Promise<DeletedAccountCases> {
+  const { data } = await api
+    .get<ApiResponse>(`/api/user/${userId}/deleted-account`, {
+      ...authRequestOptions,
+      disableDuplicate: true,
+      signal,
+    })
+    .catch((error: unknown) => {
+      signal.throwIfAborted()
+      throw deletedAccountCaseError(error)
+    })
+  if (data?.success !== true) throw deletedAccountCaseError(data)
+
+  const parsed = deletedAccountCasesSchema.safeParse(data.data)
+  if (!parsed.success) throw deletedAccountCaseError()
+  return parsed.data
+}
+
+export async function openDeletedAccountCase(
+  userId: number,
+  payload: OpenDeletedAccountCase,
+  signal: AbortSignal
+): Promise<string> {
+  const { data } = await api
+    .post<ApiResponse<{ token?: unknown }>>(
+      `/api/user/${userId}/deleted-account`,
+      payload,
+      { ...deletedAccountWriteOptions, signal }
+    )
+    .catch((error: unknown) => {
+      signal.throwIfAborted()
+      throw deletedAccountCaseError(error)
+    })
+  if (data?.success !== true) throw deletedAccountCaseError(data)
+
+  const token = data.data?.token
+  if (typeof token !== 'string' || !token.trim()) {
+    throw deletedAccountCaseError()
+  }
+  return token
+}
+
+export async function completeDeletedAccountCase(
+  userId: number,
+  payload: CompleteDeletedAccountCase,
+  proofToken: string,
+  signal: AbortSignal
+): Promise<void> {
+  const { data } = await api
+    .post<ApiResponse>(
+      `/api/user/${userId}/deleted-account/complete`,
+      payload,
+      {
+        ...deletedAccountWriteOptions,
+        headers: { 'X-Security-Proof': proofToken },
+        signal,
+      }
+    )
+    .catch((error: unknown) => {
+      signal.throwIfAborted()
+      throw deletedAccountCaseError(error)
+    })
+  if (data?.success !== true) throw deletedAccountCaseError(data)
 }
 
 // ============================================================================

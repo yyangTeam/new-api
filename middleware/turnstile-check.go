@@ -19,6 +19,15 @@ var turnstileClient = &http.Client{
 }
 
 func TurnstileCheck() gin.HandlerFunc {
+	return turnstileCheck(func(c *gin.Context) string { return c.Query("turnstile") })
+}
+
+// TurnstileHeaderCheck keeps the challenge out of request URLs and access logs.
+func TurnstileHeaderCheck() gin.HandlerFunc {
+	return turnstileCheck(func(c *gin.Context) string { return c.GetHeader("X-Turnstile-Token") })
+}
+
+func turnstileCheck(token func(*gin.Context) string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		common.OptionMapRWMutex.RLock()
 		enabled, secret := common.TurnstileCheckEnabled, common.TurnstileSecretKey
@@ -27,13 +36,13 @@ func TurnstileCheck() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		token := strings.TrimSpace(c.Query("turnstile"))
-		if token == "" {
+		challenge := strings.TrimSpace(token(c))
+		if challenge == "" {
 			common.ApiErrorT(c, "Turnstile token is empty")
 			c.Abort()
 			return
 		}
-		if !verifyTurnstile(c, secret, token) {
+		if !verifyTurnstile(c, secret, challenge) {
 			common.ApiErrorT(c, "Turnstile verification failed, please refresh and try again!")
 			c.Abort()
 			return

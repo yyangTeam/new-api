@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
@@ -70,8 +71,15 @@ func setupIntegrationDB(t *testing.T) *gorm.DB {
 		&model.CasbinRule{},
 		&model.AuthzRole{},
 		&model.PasskeyCredential{},
+		&model.UserAccessToken{},
+		&model.AuditLog{},
 	)
 	require.NoError(t, err)
+
+	// Pin the legacy PAT transition deadline against this test DB so the
+	// legacy-credential middleware below stays valid regardless of which
+	// package-level state earlier tests in the process left behind.
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()))
 
 	t.Cleanup(func() {
 		sqlDB, _ := db.DB()
@@ -108,6 +116,7 @@ func createTestUserWithPAT(t *testing.T, db *gorm.DB, username, password string,
 		Group:       "default",
 		AffCode:     common.GetRandomString(4),
 		AccessToken: &pat,
+		AuthVersion: 1,
 	}
 	require.NoError(t, db.Create(user).Error)
 	return user
@@ -126,9 +135,11 @@ func setupIntegrationRouter(t *testing.T) *gin.Engine {
 	userRoute.POST("/register", Register)
 	userRoute.POST("/login", Login)
 
-	// Token routes (authenticated via context injection)
+	// Token routes use the real dashboard auth chain so the access-token
+	// step-up identity required by AddToken is established exactly as in
+	// production.
 	tokenRoute := api.Group("/token")
-	tokenRoute.Use(patAuthMiddleware())
+	tokenRoute.Use(middleware.UserAuth())
 	{
 		tokenRoute.GET("/", GetAllTokens)
 		tokenRoute.GET("/:id", GetToken)
@@ -148,7 +159,9 @@ func setupIntegrationRouter(t *testing.T) *gin.Engine {
 	return router
 }
 
-// patAuthMiddleware is a test middleware that authenticates via PAT (access_token).
+// patAuthMiddleware is a test middleware that authenticates via a legacy PAT
+// (access_token). Channel routes are Casbin-guarded in production and not
+// declared for scoped access tokens, so they keep this legacy double.
 func patAuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		authHeader := c.GetHeader("Authorization")
@@ -279,8 +292,8 @@ func TestIntegration_TokenCRUD(t *testing.T) {
 	db := setupIntegrationDB(t)
 	router := setupIntegrationRouter(t)
 
-	pat := "test-admin-pat-1234567890123456"
-	user := createTestUserWithPAT(t, db, "tokenadmin", "pass12345", common.RoleAdminUser, pat)
+	user := createTestUserWithPAT(t, db, "tokenadmin", "pass12345", common.RoleAdminUser, "unused-pat")
+	accessToken, _ := createScopedAccessToken(t, user.Id, 0, "api_key:read", "api_key:write")
 
 	// Save original max tokens setting and set a high limit for the test
 	origMaxTokens := operation_setting.GetTokenSetting().MaxUserTokens
@@ -299,7 +312,7 @@ func TestIntegration_TokenCRUD(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	w := doRequest(router, http.MethodPost, "/api/token/", createBody, pat)
+	w := doRequest(router, http.MethodPost, "/api/token/", createBody, accessToken)
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	var createResp tokenAPIResponse
@@ -307,7 +320,7 @@ func TestIntegration_TokenCRUD(t *testing.T) {
 	assert.True(t, createResp.Success, "create token should succeed, got: %s", createResp.Message)
 
 	// --- List tokens ---
-	w = doRequest(router, http.MethodGet, "/api/token/?p=1&size=10", nil, pat)
+	w = doRequest(router, http.MethodGet, "/api/token/?p=1&size=10", nil, accessToken)
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	var listResp tokenAPIResponse
@@ -325,7 +338,7 @@ func TestIntegration_TokenCRUD(t *testing.T) {
 	assert.NotContains(t, page.Items[0].Key, "sk-", "key should be masked in list response")
 
 	// --- Get single token ---
-	w = doRequest(router, http.MethodGet, fmt.Sprintf("/api/token/%d", tokenID), nil, pat)
+	w = doRequest(router, http.MethodGet, fmt.Sprintf("/api/token/%d", tokenID), nil, accessToken)
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	var getResp tokenAPIResponse
@@ -345,7 +358,7 @@ func TestIntegration_TokenCRUD(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	w = doRequest(router, http.MethodPut, "/api/token/", updateBody, pat)
+	w = doRequest(router, http.MethodPut, "/api/token/", updateBody, accessToken)
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	var updateResp tokenAPIResponse
@@ -358,7 +371,7 @@ func TestIntegration_TokenCRUD(t *testing.T) {
 	assert.Equal(t, "renamed-token", updatedToken.Name)
 
 	// --- Delete token ---
-	w = doRequest(router, http.MethodDelete, fmt.Sprintf("/api/token/%d", tokenID), nil, pat)
+	w = doRequest(router, http.MethodDelete, fmt.Sprintf("/api/token/%d", tokenID), nil, accessToken)
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	var delResp tokenAPIResponse
@@ -375,8 +388,8 @@ func TestIntegration_TokenCreateExceedsLimit(t *testing.T) {
 	db := setupIntegrationDB(t)
 	router := setupIntegrationRouter(t)
 
-	pat := "test-limit-pat-12345678901234"
-	user := createTestUserWithPAT(t, db, "limituser", "pass12345", common.RoleCommonUser, pat)
+	user := createTestUserWithPAT(t, db, "limituser", "pass12345", common.RoleCommonUser, "unused-pat")
+	accessToken, _ := createScopedAccessToken(t, user.Id, 0, "api_key:write")
 
 	// Set max tokens to 2
 	origMaxTokens := operation_setting.GetTokenSetting().MaxUserTokens
@@ -412,7 +425,7 @@ func TestIntegration_TokenCreateExceedsLimit(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	w := doRequest(router, http.MethodPost, "/api/token/", createBody, pat)
+	w := doRequest(router, http.MethodPost, "/api/token/", createBody, accessToken)
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	var resp tokenAPIResponse

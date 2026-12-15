@@ -42,7 +42,7 @@ describe('useFilters', () => {
   test('returns default filter values', () => {
     const { result } = renderHook(() => useFilters(mockModels))
     expect(result.current.searchInput).toBe('')
-    expect(result.current.sortBy).toBe('name')
+    expect(result.current.sortBy).toBe('recommended')
     expect(result.current.vendorFilter).toBe('all')
     expect(result.current.groupFilter).toBe('all')
     expect(result.current.quotaTypeFilter).toBe('all')

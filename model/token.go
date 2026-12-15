@@ -1,6 +1,7 @@
 package model
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"strings"
@@ -32,6 +33,7 @@ type Token struct {
 	DeletedAt          gorm.DeletedAt `gorm:"index"`
 	// 允许用此令牌查询所属用户的额度；新建令牌默认开启，已有令牌升级后保持关闭
 	AllowUserQuotaQuery bool   `json:"allow_user_quota_query"`
+	RelayTokenEpoch     int64  `json:"-" gorm:"type:bigint;not null;default:0;<-:create"`
 	CacheExpiresAt      int64  `json:"-" gorm:"-"`
 	CacheMAC            string `json:"-" gorm:"-"`
 }
@@ -177,7 +179,7 @@ func SearchUserTokens(userId int, keyword string, token string, offset int, limi
 	maxTokens := operation_setting.GetMaxUserTokens()
 	hasFuzzy := strings.Contains(keyword, "%") || strings.Contains(token, "%")
 	if hasFuzzy {
-		count, err := CountUserTokens(userId)
+		count, err := CountCurrentRelayTokens(userId)
 		if err != nil {
 			common.SysLog(common.LogText("failed to count user tokens: %s", err.Error()))
 			return nil, 0, common.NewMessage("Failed to get the token count")
@@ -188,6 +190,12 @@ func SearchUserTokens(userId int, keyword string, token string, offset int, limi
 	}
 
 	baseQuery := DB.Model(&Token{}).Where("user_id = ?", userId)
+	if hasFuzzy {
+		// Retired generations remain visible to exact searches, but must not
+		// consume the restored owner's allowance or enlarge fuzzy scans.
+		ownerEpoch := DB.Model(&User{}).Select("relay_token_epoch").Where("id = ?", userId)
+		baseQuery = baseQuery.Where("relay_token_epoch = (?)", ownerEpoch)
+	}
 
 	// 非空才加 LIKE 条件，空则跳过（不过滤该字段）
 	if keyword != "" {
@@ -304,10 +312,61 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 	return token, nil
 }
 
+// Insert persists a token as supplied. Credential issuance must use one of
+// the lifecycle-checked paths below.
 func (token *Token) Insert() error {
-	var err error
-	err = DB.Create(token).Error
-	return err
+	return DB.Create(token).Error
+}
+
+// InsertForRegistration can only issue a default token for an active owner
+// who has never been restored. Registration must not cross a recovery boundary.
+func (token *Token) InsertForRegistration() error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var owner User
+		if err := lockForUpdate(tx).Select("id").
+			Where("id = ? AND status = ? AND relay_token_epoch = 0", token.UserId, common.UserStatusEnabled).
+			First(&owner).Error; err != nil {
+			return err
+		}
+		token.RelayTokenEpoch = 0
+		return tx.Create(token).Error
+	})
+}
+
+// IssueForDashboard binds a new relay key to the durable epoch while holding
+// the owner lock. Recheck the credential in this transaction so a request
+// authenticated before a restore cannot issue a key in the new epoch.
+// legacyCredential is only used for an authenticated legacy dashboard token.
+func (token *Token) IssueForDashboard(identity AuthSessionIdentity, legacyCredential string) error {
+	if identity.UserID <= 0 || token.UserId != identity.UserID {
+		return ErrUserSessionInactive
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var owner User
+		if legacyCredential != "" {
+			if err := lockForUpdate(tx).Select("id", "status", "auth_version", "relay_token_epoch", "access_token").First(&owner, identity.UserID).Error; err != nil {
+				return err
+			}
+			if identity.SessionID != "" || LegacyAccessTokensRetired(common.GetTimestamp()) ||
+				owner.Status != common.UserStatusEnabled || owner.AuthVersion != identity.UserAuthVersion ||
+				owner.AccessToken == nil || subtle.ConstantTimeCompare([]byte(*owner.AccessToken), []byte(legacyCredential)) != 1 {
+				return ErrUserSessionInactive
+			}
+		} else {
+			if err := ValidateAuthSessionWithTx(tx, identity); err != nil {
+				return err
+			}
+			// The session/credential check already holds the owner lock.
+			if err := tx.Select("id", "relay_token_epoch").First(&owner, identity.UserID).Error; err != nil {
+				return err
+			}
+		}
+		if owner.RelayTokenEpoch < 0 {
+			return ErrUserSessionInactive
+		}
+		token.RelayTokenEpoch = owner.RelayTokenEpoch
+		return tx.Create(token).Error
+	})
 }
 
 // Update Make sure your token's fields is completed, because this will update non-zero values
@@ -437,6 +496,16 @@ func decreaseTokenQuota(id int, quota int) (err error) {
 		},
 	).Error
 	return err
+}
+
+// CountCurrentRelayTokens counts only the owner's current issuance epoch.
+// Retained rows from before account recovery still count for pagination, but
+// they cannot prevent the owner from issuing replacements.
+func CountCurrentRelayTokens(userID int) (int64, error) {
+	ownerEpoch := DB.Model(&User{}).Select("relay_token_epoch").Where("id = ?", userID)
+	var count int64
+	err := DB.Model(&Token{}).Where("user_id = ? AND relay_token_epoch = (?)", userID, ownerEpoch).Count(&count).Error
+	return count, err
 }
 
 // CountUserTokens returns total number of tokens for the given user, used for pagination

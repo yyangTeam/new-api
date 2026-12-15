@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -251,11 +252,8 @@ func GetTokenUsage(c *gin.Context) {
 		})
 		return
 	}
-	tokenKey := parts[1]
-
-	token, err := model.GetTokenByKey(strings.TrimPrefix(tokenKey, "sk-"), false)
-	if err != nil {
-		common.SysError(common.LogText("failed to get token by key: %s", err.Error()))
+	token, ok := middleware.GetReadOnlyRelayToken(c)
+	if !ok || token.Key != strings.TrimPrefix(parts[1], "sk-") {
 		common.ApiErrorI18n(c, i18n.MsgTokenGetInfoFailed)
 		return
 	}
@@ -329,7 +327,7 @@ func AddToken(c *gin.Context) {
 	}
 	// 检查用户令牌数量是否已达上限
 	maxTokens := operation_setting.GetMaxUserTokens()
-	count, err := model.CountUserTokens(c.GetInt("id"))
+	count, err := model.CountCurrentRelayTokens(c.GetInt("id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -369,7 +367,7 @@ func AddToken(c *gin.Context) {
 		AutoGroups:         token.AutoGroups,
 	}
 	cleanToken.AllowUserQuotaQuery = request.AllowUserQuotaQuery == nil || *request.AllowUserQuotaQuery
-	err = cleanToken.Insert()
+	err = middleware.IssueRelayToken(c, &cleanToken)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -684,7 +682,7 @@ func CreateTokenBatch(c *gin.Context) {
 
 	userId := c.GetInt("id")
 	maxTokens := operation_setting.GetMaxUserTokens()
-	count, err := model.CountUserTokens(userId)
+	count, err := model.CountCurrentRelayTokens(userId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -738,7 +736,7 @@ func CreateTokenBatch(c *gin.Context) {
 			// 默认开启用户额度查询，与单个新建保持一致；显式 false 时关闭。
 			AllowUserQuotaQuery: req.AllowUserQuotaQuery == nil || *req.AllowUserQuotaQuery,
 		}
-		if err := token.Insert(); err != nil {
+		if err := middleware.IssueRelayToken(c, &token); err != nil {
 			reason := err.Error()
 			result.Failed++
 			result.Items = append(result.Items, TokenBatchCreateItem{

@@ -2,15 +2,19 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
@@ -98,6 +102,7 @@ func GetStatus(c *gin.Context) {
 		"default_use_auto_group":        setting.DefaultUseAutoGroup,
 
 		"password_login_encryption_enabled": common.PasswordLoginEncryptionEnabled,
+		"deleted_account_recovery_enabled":  model.DeletedAccountRecoveryEnabled(),
 
 		"usd_exchange_rate": operation_setting.USDExchangeRate,
 		"price":             operation_setting.Price,
@@ -221,7 +226,6 @@ func GetHomePageContent(c *gin.Context) {
 	serveRevalidatedJSON(c, homePageContent)
 }
 
-// Limit anonymous email work independently of the per-IP request limits.
 const maxAccountEmails = 32
 
 var accountEmailSlots = semaphore.NewWeighted(maxAccountEmails)
@@ -274,6 +278,8 @@ func SendEmailVerification(c *gin.Context) {
 }
 
 func deliverRegistrationEmail(email, lang, requestID string) {
+	// A taken address is indistinguishable from an unregistered one in both
+	// the response and the logs, so this endpoint cannot enumerate accounts.
 	count, err := model.CountUsersByEmail(email)
 	if err != nil {
 		common.SysError(common.LogText("Registration email lookup failed (request %s)", requestID))
@@ -291,7 +297,12 @@ func deliverRegistrationEmail(email, lang, requestID string) {
 	common.OptionMapRWMutex.RUnlock()
 	code := common.GenerateVerificationCode(6)
 	subject := i18n.Translate(lang, i18n.MsgEmailVerificationSubject, systemName)
-	content := fmt.Sprintf("<p>%s</p><p>%s</p><p>%s</p>",
+	content := fmt.Sprintf(
+		`<p style="margin:0 0 24px;font-size:16px;color:#1e293b;">%s</p>`+
+			`<table width="100%%" cellpadding="0" cellspacing="0" role="presentation"><tr><td align="center" style="padding:20px 0 28px;">`+
+			`<div style="display:inline-block;background:linear-gradient(135deg,#f0f0ff,#f5f3ff);border:2px solid #e0e7ff;border-radius:12px;padding:18px 40px;font-size:18px;font-weight:700;color:#4f46e5;">%s</div>`+
+			`</td></tr></table>`+
+			`<p style="margin:0;color:#94a3b8;font-size:13px;">%s</p>`,
 		i18n.Translate(lang, i18n.MsgEmailVerificationGreeting, systemName),
 		i18n.Translate(lang, i18n.MsgEmailVerificationCode, map[string]any{"Code": code}),
 		i18n.Translate(lang, i18n.MsgEmailVerificationValidity, map[string]any{"Minutes": common.VerificationValidMinutes}))
@@ -307,50 +318,61 @@ func SendPasswordResetEmail(c *gin.Context) {
 	if !requirePasswordLogin(c) {
 		return
 	}
+	c.Header("Cache-Control", "no-store")
 	email := model.NormalizeEmail(c.Query("email"))
 	if err := common.Validate.Var(email, "required,email"); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	// Admission and the response are independent of whether this address has
+	// an account; a lookup or provider stall never reaches the HTTP path.
 	dispatchAccountEmail(c, email, deliverPasswordResetEmail)
 }
 
-func deliverPasswordResetEmail(email, lang, requestID string) {
-	user, err := model.GetUniqueUserByEmail(email)
+func deliverPasswordResetEmail(email, fallbackLang, requestID string) {
+	// The worker owns its context: the request is complete by the time
+	// delivery runs, so the bounded delivery deadline is the only clock.
+	ctx := context.Background()
+	// The configured address is the sole origin; never derive a reset link
+	// from the incoming Host or forwarded headers.
+	base, err := url.Parse(system_setting.ServerAddress)
+	if err != nil || base.Scheme != "https" || base.Hostname() == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
+		logger.LogWarn(ctx, common.LogText("password reset requires a configured HTTPS server address"))
+		return
+	}
+	minutes := common.VerificationValidMinutes
+	token, user, err := model.CreatePasswordResetFlow(email, time.Now().Add(time.Duration(minutes)*time.Minute))
 	if err != nil {
-		if !errors.Is(err, model.ErrEmailNotFound) {
-			common.SysError(common.LogText("Password reset email lookup failed (request %s)", requestID))
+		if !errors.Is(err, model.ErrEmailNotFound) && !errors.Is(err, model.ErrEmailAmbiguous) && !errors.Is(err, model.ErrAuthFlowInvalid) {
+			logger.LogError(ctx, common.LogText("failed to create password reset flow (request %s)", requestID))
 		}
 		return
 	}
-	storedEmail := model.NormalizeEmail(user.Email)
-	if storedEmail == "" || storedEmail != email {
-		return
+	link := base.JoinPath("user", "reset")
+	link.RawQuery = url.Values{"email": {email}, "token": {token}}.Encode()
+	lang := user.GetSetting().Language
+	if lang == "" {
+		lang = fallbackLang
 	}
-	common.OptionMapRWMutex.RLock()
-	enabled, serverAddress := common.PasswordLoginEnabled, system_setting.ServerAddress
 	systemName := map[string]any{"SystemName": common.SystemName}
-	common.OptionMapRWMutex.RUnlock()
-	if !enabled {
-		return
-	}
-	if preferred := user.GetSetting().Language; preferred != "" {
-		lang = preferred
-	}
-	code := common.GenerateVerificationCode(0)
-	link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", serverAddress, url.QueryEscape(storedEmail), url.QueryEscape(code))
-	linkParams := map[string]any{"Link": link}
+	linkParams := map[string]any{"Link": html.EscapeString(link.String())}
 	subject := i18n.Translate(lang, i18n.MsgEmailPasswordResetSubject, systemName)
-	content := fmt.Sprintf("<p>%s</p><p>%s</p><p>%s </p><p>%s</p>",
+	content := fmt.Sprintf(
+		`<p style="margin:0 0 28px;font-size:16px;color:#1e293b;">%s</p>`+
+			`<table width="100%%" cellpadding="0" cellspacing="0" role="presentation"><tr><td align="center" style="padding:4px 0 28px;background:linear-gradient(135deg,#f0f0ff,#f5f3ff);border-radius:8px;">%s</td></tr></table>`+
+			`<p style="margin:0 0 20px;word-break:break-all;color:#6366f1;font-size:13px;">%s</p>`+
+			`<p style="margin:0;color:#94a3b8;font-size:13px;">%s</p>`,
 		i18n.Translate(lang, i18n.MsgEmailPasswordResetGreeting, systemName),
 		i18n.Translate(lang, i18n.MsgEmailPasswordResetLink, linkParams),
 		i18n.Translate(lang, i18n.MsgEmailPasswordResetLinkFallback, linkParams),
-		i18n.Translate(lang, i18n.MsgEmailPasswordResetValidity, map[string]any{"Minutes": common.VerificationValidMinutes}))
+		i18n.Translate(lang, i18n.MsgEmailPasswordResetValidity, map[string]any{"Minutes": minutes}))
 	// Keep the mailbox spelling on file for delivery, including legacy mixed-case local parts.
-	common.RegisterVerificationCodeWithKey(storedEmail, code, common.PasswordResetPurpose)
-	if err := service.SendEmail(lang, subject, strings.TrimSpace(user.Email), content); err != nil {
-		common.ConsumeCodeWithKey(storedEmail, code, common.PasswordResetPurpose)
-		common.SysError(common.LogText("Password reset email delivery failed (request %s, error %T)", requestID, err))
+	if err := service.SendEmailWithContext(ctx, lang, subject, strings.TrimSpace(user.Email), content); err != nil {
+		logger.LogError(ctx, common.LogText("failed to send password reset email (user_id=%d)", user.Id))
+		if err := model.CancelPasswordResetFlow(token); err != nil &&
+			!errors.Is(err, model.ErrAuthFlowExpired) && !errors.Is(err, model.ErrAuthFlowConsumed) && !errors.Is(err, model.ErrAuthFlowInvalid) {
+			logger.LogError(ctx, common.LogText("failed to cancel undelivered password reset flow (user_id=%d)", user.Id))
+		}
 	}
 }
 
@@ -363,10 +385,10 @@ func ResetPassword(c *gin.Context) {
 	if !requirePasswordLogin(c) {
 		return
 	}
+	c.Header("Cache-Control", "no-store")
 	var req PasswordResetRequest
-	err := common.DecodeJson(c.Request.Body, &req)
-	if err != nil {
-		common.ApiError(c, err)
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
 	req.Email = model.NormalizeEmail(req.Email)
@@ -374,24 +396,37 @@ func ResetPassword(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if !common.ConsumeCodeWithKey(req.Email, req.Token, common.PasswordResetPurpose) {
+	// Keep returning a generated password for clients that do not submit one.
+	// crypto/rand.Text provides at least 128 bits of randomness.
+	password := rand.Text()
+	user, err := model.RedeemPasswordResetFlow(req.Email, req.Token, password)
+	if err != nil {
+		if errors.Is(err, model.ErrAuthFlowInvalid) || errors.Is(err, model.ErrAuthFlowExpired) || errors.Is(err, model.ErrAuthFlowConsumed) {
+			logger.LogWarn(c.Request.Context(), common.LogText("password reset credential rejected"))
+		} else {
+			logger.LogError(c.Request.Context(), common.LogText("failed to redeem password reset flow"))
+		}
 		common.ApiErrorT(c, "Password reset link is invalid or has expired")
 		return
 	}
-	password := common.GenerateVerificationCode(12)
-	err = model.ResetUserPasswordByEmail(req.Email, password)
-	if err != nil {
-		if errors.Is(err, model.ErrEmailNotFound) || errors.Is(err, model.ErrEmailAmbiguous) {
-			common.ApiErrorT(c, "Password reset link is invalid or has expired")
-			return
-		}
-		common.ApiError(c, err)
-		return
+	model.RecordAuditLog(c, model.AuditLog{
+		UserId: user.Id, Username: user.Username, ActorRole: user.Role,
+		Category: model.AuditCategorySecurity, Action: "password_reset", AuthMethod: "password_reset",
+		Success: true, Content: "Password reset",
+	})
+	lang := user.GetSetting().Language
+	if lang == "" {
+		lang = i18n.StatedLang(c)
 	}
+	notifyCtx := context.WithoutCancel(c.Request.Context())
+	go func(userID int, lang, email string) {
+		if err := service.NotifyAccountSecurityChange(lang, email, i18n.MsgSecurityEventPasswordUpdated); err != nil {
+			logger.LogError(notifyCtx, common.LogText("failed to send password reset security notice (user_id=%d)", userID))
+		}
+	}(user.Id, lang, strings.TrimSpace(user.Email))
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data":    password,
 	})
-	return
 }

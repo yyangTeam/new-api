@@ -18,6 +18,15 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { AuthBundle } from '@/stores/auth-store'
 
+import type { DeletedAccountAction } from '../deleted-account/types'
+
+export type DeletedAccountProofContext = {
+  user_id: number
+  deletion_version: string
+  case_id: string
+  ticket: string
+}
+
 export type VerificationMethod =
   | '2fa'
   | 'passkey'
@@ -46,6 +55,7 @@ export type SecurityProofScope =
   | 'admin.user.passkey.reset'
   | 'admin.user.2fa.disable'
   | 'admin.user.binding.clear'
+  | `admin.user.deleted.${DeletedAccountAction}`
 
 /** ManageUser actions that change a user's status or role and need step-up. */
 export type AdminUserManageAction = 'disable' | 'enable' | 'promote' | 'demote'
@@ -75,6 +85,10 @@ export type VerificationOperation =
       context:
         | { user_id: number; binding_type: string }
         | { user_id: number; provider_id: number }
+    }
+  | {
+      scope: `admin.user.deleted.${DeletedAccountAction}`
+      context: DeletedAccountProofContext
     }
   | {
       scope: 'access_token.generate'

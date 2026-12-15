@@ -16,16 +16,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useEffect, useRef } from 'react'
-import { useTranslation } from 'react-i18next'
-
-import { Alert, AlertDescription } from '@/components/ui/alert'
+import { useEffect, useEffectEvent, useRef } from 'react'
 
 declare global {
   interface Window {
     turnstile?: {
       render: (element: HTMLElement, options: Record<string, unknown>) => string
-      remove: (widgetId: string) => void
+      remove?: (widgetId: string) => void
     }
   }
 }
@@ -43,58 +40,63 @@ export function Turnstile({
   onExpire,
   className,
 }: TurnstileProps) {
-  const { t } = useTranslation()
   const ref = useRef<HTMLDivElement | null>(null)
+  const verify = useEffectEvent(onVerify)
+  const expire = useEffectEvent(() => onExpire?.())
 
   useEffect(() => {
-    if (!siteKey) return
+    const element = ref.current
+    if (!element) return
+
+    let active = true
     let widgetId: string | undefined
-    let script: HTMLScriptElement | null = null
     const render = () => {
-      if (!ref.current || !window.turnstile) return
+      if (!active || !window.turnstile) return
+      const clearToken = () => {
+        if (active) expire()
+      }
       try {
-        widgetId = window.turnstile.render(ref.current, {
+        widgetId = window.turnstile.render(element, {
           sitekey: siteKey,
-          callback: (token: string) => onVerify(token),
-          'error-callback': () => onExpire?.(),
-          'expired-callback': () => onExpire?.(),
+          callback: (token: string) => {
+            if (active) verify(token)
+          },
+          'error-callback': clearToken,
+          'expired-callback': clearToken,
         })
       } catch {
-        /* empty */
+        clearToken()
       }
     }
 
+    let script: HTMLScriptElement | null = null
     if (window.turnstile) {
       render()
     } else {
-      // A previous page may have started loading the script before navigation.
       script = document.querySelector<HTMLScriptElement>('#cf-turnstile')
       if (!script) {
-        script = document.createElement('script')
-        script.id = 'cf-turnstile'
-        script.src =
+        const created = document.createElement('script')
+        created.id = 'cf-turnstile'
+        created.src =
           'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
-        script.async = true
-        script.defer = true
-        document.head.appendChild(script)
+        created.async = true
+        created.defer = true
+        created.addEventListener('error', () => created.remove(), {
+          once: true,
+        })
+        document.head.appendChild(created)
+        script = created
       }
+      // A previous route may already be loading the shared script.
       script.addEventListener('load', render, { once: true })
     }
-    return () => {
-      script?.removeEventListener('load', render)
-      if (widgetId) window.turnstile?.remove(widgetId)
-    }
-  }, [siteKey, onVerify, onExpire])
 
-  if (!siteKey) {
-    return (
-      <Alert variant='destructive'>
-        <AlertDescription>
-          {t('Turnstile is enabled but site key is empty.')}
-        </AlertDescription>
-      </Alert>
-    )
-  }
+    return () => {
+      active = false
+      script?.removeEventListener('load', render)
+      if (widgetId) window.turnstile?.remove?.(widgetId)
+    }
+  }, [siteKey])
 
   return <div ref={ref} className={className} />
 }

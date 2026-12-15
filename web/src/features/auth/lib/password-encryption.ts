@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { t } from 'i18next'
 
-import { api } from '@/lib/api'
+import { api, type ApiRequestConfig } from '@/lib/api'
 
 interface PasswordEncryptionKey {
   kid: string
@@ -41,10 +41,11 @@ export function clearPasswordEncryptionCache(): void {
 }
 
 export async function encryptPassword(
-  password: string
+  password: string,
+  requestOptions?: ApiRequestConfig
 ): Promise<EncryptedPassword> {
   try {
-    const key = await getPasswordEncryptionKey()
+    const key = await getPasswordEncryptionKey(requestOptions)
     const ciphertext = await rsaOaepEncrypt(password, key.public_key, key.kid)
     return {
       password_encrypted: ciphertext,
@@ -56,7 +57,9 @@ export async function encryptPassword(
   }
 }
 
-async function getPasswordEncryptionKey(): Promise<PasswordEncryptionKey> {
+async function getPasswordEncryptionKey(
+  requestOptions?: ApiRequestConfig
+): Promise<PasswordEncryptionKey> {
   const now = Date.now()
   if (cachedKey && now - cachedAt < KEY_CACHE_TTL_MS) {
     return cachedKey
@@ -65,7 +68,7 @@ async function getPasswordEncryptionKey(): Promise<PasswordEncryptionKey> {
   const response = await api.get<{
     success: boolean
     data?: PasswordEncryptionKey
-  }>('/api/user/login/encryption-key')
+  }>('/api/user/login/encryption-key', requestOptions)
   const key = response.data?.data
   if (!response.data?.success || !key?.kid || !key.public_key) {
     throw new Error('Password encryption key is unavailable')

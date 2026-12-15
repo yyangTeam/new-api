@@ -342,7 +342,7 @@ func Register(c *gin.Context) {
 		if setting.DefaultUseAutoGroup {
 			token.Group = "auto"
 		}
-		if err := token.Insert(); err != nil {
+		if err := token.InsertForRegistration(); err != nil {
 			common.ApiErrorT(c, "Failed to create default token")
 			return
 		}
@@ -364,6 +364,11 @@ func GetAllUsers(c *gin.Context) {
 		return
 	}
 
+	if _, browser := middleware.GetSessionAuthIdentity(c); browser {
+		for _, user := range users {
+			user.AllowedDeletedAccountActions = user.DeletedAccountActions()
+		}
+	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
 
@@ -394,6 +399,11 @@ func SearchUsers(c *gin.Context) {
 		return
 	}
 
+	if _, browser := middleware.GetSessionAuthIdentity(c); browser {
+		for _, user := range users {
+			user.AllowedDeletedAccountActions = user.DeletedAccountActions()
+		}
+	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
 	common.ApiSuccess(c, pageInfo)

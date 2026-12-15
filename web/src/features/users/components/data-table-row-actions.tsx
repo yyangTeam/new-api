@@ -37,6 +37,7 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { DataTableRowActionMenu } from '@/components/data-table/core/row-action-menu'
 import { Button } from '@/components/ui/button'
 import {
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuShortcut,
@@ -46,6 +47,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import type { DeletedAccountAction } from '@/features/auth/deleted-account/types'
 import type { AdminUserManageAction } from '@/features/auth/secure-verification'
 import { UserSubscriptionsDialog } from '@/features/subscriptions/components/dialogs/user-subscriptions-dialog'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -59,7 +61,8 @@ import {
   isUserDeleted,
 } from '../constants'
 import { getUserActionMessage } from '../lib'
-import type { User } from '../types'
+import { deletedAccountActionsSchema, type User } from '../types'
+import { DeletedAccountCaseDialog } from './dialogs/deleted-account-case-dialog'
 import { UserBindingDialog } from './dialogs/user-binding-dialog'
 import { useUsers } from './users-provider'
 
@@ -68,6 +71,43 @@ const MANAGE_ACTION_TITLES: Record<AdminUserManageAction, string> = {
   enable: 'Verify to enable user',
   promote: 'Verify to promote user',
   demote: 'Verify to demote user',
+}
+
+interface DeletedAccountRowActionsProps {
+  user: User
+  actions: DeletedAccountAction[]
+}
+
+function DeletedAccountRowActions(props: DeletedAccountRowActionsProps) {
+  const { t } = useTranslation()
+  const [action, setAction] = useState<DeletedAccountAction | null>(null)
+
+  return (
+    <div className='-ml-1.5 flex items-center'>
+      <DataTableRowActionMenu ariaLabel={t('Deleted account actions')}>
+        <DropdownMenuGroup>
+          {props.actions.includes('restore') && (
+            <DropdownMenuItem onClick={() => setAction('restore')}>
+              {t('Restore account')}
+            </DropdownMenuItem>
+          )}
+          {props.actions.includes('release_email') && (
+            <DropdownMenuItem onClick={() => setAction('release_email')}>
+              {t('Release email')}
+            </DropdownMenuItem>
+          )}
+        </DropdownMenuGroup>
+      </DataTableRowActionMenu>
+      {action && props.actions.includes(action) && (
+        <DeletedAccountCaseDialog
+          key={action}
+          user={props.user}
+          action={action}
+          onClose={() => setAction(null)}
+        />
+      )}
+    </div>
+  )
 }
 
 interface DataTableRowActionsProps {
@@ -188,8 +228,29 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const isAdmin = user.role >= USER_ROLE.ADMIN
   const isRoot = user.role === USER_ROLE.ROOT
 
-  if (isUserDeleted(user)) {
-    return null
+  if (isUserDeleted(user) || user.status === USER_STATUS.DELETED) {
+    const actions = deletedAccountActionsSchema.safeParse(
+      user.deleted_account_actions
+    )
+    if (
+      user.role !== USER_ROLE.USER ||
+      user.status !== USER_STATUS.ENABLED ||
+      !Number.isSafeInteger(user.id) ||
+      user.id <= 0 ||
+      typeof user.DeletedAt !== 'string' ||
+      !Number.isFinite(Date.parse(user.DeletedAt)) ||
+      !actions.success ||
+      actions.data.length === 0
+    ) {
+      return null
+    }
+    return (
+      <DeletedAccountRowActions
+        key={`${user.id}:${user.DeletedAt}:${actions.data.join(':')}`}
+        user={user}
+        actions={actions.data}
+      />
+    )
   }
 
   return (

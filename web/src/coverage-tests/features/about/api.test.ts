@@ -17,7 +17,11 @@ describe('getAboutContent', () => {
 
     const result = await getAboutContent()
 
-    expect(api.get).toHaveBeenCalledWith('/api/about')
+    // The endpoint opts out of the global `Cache-Control: no-store` so the
+    // browser can revalidate with an ETag and get 304 responses.
+    expect(api.get).toHaveBeenCalledWith('/api/about', {
+      headers: { 'Cache-Control': null },
+    })
     expect(result).toEqual(mockResponse.data)
   })
 
