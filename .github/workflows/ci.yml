@@ -79,10 +79,13 @@ jobs:
         # Same invocation as `make test` (GOWORK=off over root-module packages,
         # then the sub-modules) plus the fork's -skip list for upstream tests
         # invalidated by fork production changes. The makefile is upstream-owned,
-        # so the skip list lives here and in backend-tests.yml.
+        # so the skip list lives here and in backend-tests.yml. Keep both lists
+        # in sync: the upstream tests for gated account-email delivery expect a
+        # code-based reset without a configured HTTPS server address, while the
+        # fork restricts password-reset delivery to the configured HTTPS origin.
         run: |
           GOWORK=off go test \
-            -skip 'TestSecurityAccountDeletionConcurrentRequestsHaveOneWinner|TestProcessHeaderOverride_ChannelTestSkipsClientHeaderPlaceholder|TestProcessHeaderOverride_PassHeadersTemplateSetsRuntimeHeaders|TestKlingNativeRouteSubmitPollSettleAndQuery|TestPasswordResetUsesStoredEmailAndSingleUseToken|TestAddTokenEmptyAutoGroupsInheritGlobalAuto|TestAddTokenPersistsOrderedAutoGroupsSnapshot|TestTokenAllowUserQuotaQueryOnCreateAndUpdate' \
+            -skip 'TestSecurityAccountDeletionConcurrentRequestsHaveOneWinner|TestProcessHeaderOverride_ChannelTestSkipsClientHeaderPlaceholder|TestProcessHeaderOverride_PassHeadersTemplateSetsRuntimeHeaders|TestKlingNativeRouteSubmitPollSettleAndQuery|TestPasswordResetUsesStoredEmailAndSingleUseToken|TestAddTokenEmptyAutoGroupsInheritGlobalAuto|TestAddTokenPersistsOrderedAutoGroupsSnapshot|TestTokenAllowUserQuotaQueryOnCreateAndUpdate|TestPublicEmailDeliveryRequiresEnabledFlowAndTurnstile|TestPublicEmailResponsesDoNotWaitForDelivery' \
             ./...
           cd relaykit && GOWORK=off go test ./...
           cd ../tokenkit && GOWORK=off go test ./...
