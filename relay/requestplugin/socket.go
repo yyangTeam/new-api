@@ -71,7 +71,7 @@ func ResponsesSocket(c *gin.Context, info *relaycommon.RelayInfo, send func([]by
 	if plan.replies {
 		if instances := plan.scope(StageReply, call.Group, call.Model, call.channelType(), call.Bound); len(instances) > 0 {
 			call.Format = string(types.RelayFormatOpenAIResponses)
-			check := newReplyCheck(c.Request.Context(), plan, instances)
+			check := newReplyCheck(c.Request.Context(), plan, instances, nil)
 			check.call, check.stream = call, true
 			socket.writer = &replyWriter{c: c, info: info, format: types.RelayFormatOpenAIResponses, check: check, mode: replyStream, recordAt: -1, socket: socket.out}
 		}
@@ -510,7 +510,7 @@ func (r *Realtime) start(id string) *realtimeResponse {
 		response.capture = &responseCapture{socket: true}
 	}
 	if len(r.reply) > 0 {
-		check := newReplyCheck(r.ctx, r.plan, r.reply)
+		check := newReplyCheck(r.ctx, r.plan, r.reply, nil)
 		check.call, check.stream = r.call, true
 		response.writer = &replyWriter{c: r.c, format: types.RelayFormatOpenAIRealtime, check: check, mode: replyStream, recordAt: -1,
 			socket: func(message []byte) { response.out(r, message) }}

@@ -43,6 +43,18 @@ type ChannelSettings struct {
 	// RequestPlugins lists the request plugin instances the channel binds,
 	// by instance id, in run order.
 	RequestPlugins []string `json:"request_plugins,omitempty"`
+	// EnforceOutputLimits makes the gateway enforce the client's stop
+	// sequences and max-tokens-family limits on this channel's answers, for
+	// upstreams that drop them: the answer is cut where a stop sequence
+	// begins or the completion token limit is reached, and ends cleanly with
+	// the matching finish reason. Usage and billing stay as the upstream
+	// reported them.
+	EnforceOutputLimits bool `json:"enforce_output_limits,omitempty"`
+	// EnforceOutputLimitGroups scopes that enforcement to the listed request
+	// groups: only a request whose using group is listed gets the cut, so the
+	// feature never widens to every group of the channel by accident. An
+	// empty list keeps the enforcement off even with EnforceOutputLimits set.
+	EnforceOutputLimitGroups []string `json:"enforce_output_limit_groups,omitempty"`
 }
 
 // BindsTaskPlugin reports whether the channel is bound to the task plugin,

@@ -125,6 +125,12 @@ export interface ChannelSettings {
   http2_connection_shards?: number
   tls_insecure_skip_verify?: boolean
   no_charge_empty_failure?: boolean
+  /** Cut answers at the client's stop sequences and completion token limit,
+   * for upstreams that drop them. */
+  enforce_output_limits?: boolean
+  /** Request groups whose answers get the limit enforcement; empty keeps it
+   * off even with the switch on. */
+  enforce_output_limit_groups?: string[]
 }
 
 export interface ChannelOtherSettings {

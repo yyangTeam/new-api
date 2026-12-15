@@ -276,6 +276,9 @@ export const channelFormSchema = z
     responses_websocket_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
+    // Output limit enforcement (stored in setting JSON)
+    enforce_output_limits: z.boolean().optional(),
+    enforce_output_limit_groups: z.array(z.string()).optional(),
     // Type-specific settings (stored in settings JSON)
     is_enterprise_account: z.boolean().optional(), // OpenRouter specific
     vertex_key_type: z.enum(['json', 'api_key']).optional(), // Vertex AI specific
@@ -483,6 +486,8 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   responses_websocket_enabled: false,
   system_prompt: '',
   system_prompt_override: false,
+  enforce_output_limits: false,
+  enforce_output_limit_groups: [],
   // Type-specific settings
   is_enterprise_account: false,
   vertex_key_type: 'json',
@@ -536,6 +541,8 @@ export function transformChannelToFormDefaults(
     responses_websocket_enabled: false,
     system_prompt: '',
     system_prompt_override: false,
+    enforce_output_limits: false,
+    enforce_output_limit_groups: [] as string[],
   }
 
   if (channel.setting) {
@@ -565,6 +572,14 @@ export function transformChannelToFormDefaults(
           parsed.responses_websocket_enabled === true,
         system_prompt: parsed.system_prompt || '',
         system_prompt_override: parsed.system_prompt_override || false,
+        enforce_output_limits: parsed.enforce_output_limits === true,
+        enforce_output_limit_groups: Array.isArray(
+          parsed.enforce_output_limit_groups
+        )
+          ? parsed.enforce_output_limit_groups.filter(
+              (group: unknown): group is string => typeof group === 'string'
+            )
+          : [],
       }
     } catch (error) {
       // eslint-disable-next-line no-console
@@ -746,6 +761,17 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
   }
   if (formData.no_charge_empty_failure === true) {
     settingObj.no_charge_empty_failure = true
+  }
+  if (formData.enforce_output_limits === true) {
+    settingObj.enforce_output_limits = true
+    // Without a group the backend keeps the enforcement off, so an empty
+    // selection is simply not persisted.
+    const limitGroups = formData.enforce_output_limit_groups?.filter(
+      (group) => group.trim() !== ''
+    )
+    if (limitGroups?.length) {
+      settingObj.enforce_output_limit_groups = limitGroups
+    }
   }
 
   return JSON.stringify(settingObj)
