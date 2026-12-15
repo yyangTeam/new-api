@@ -75,7 +75,7 @@ func replyEndpoint(format types.RelayFormat, mode int, path string) bool {
 // does nothing.
 func Reply(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo) func() {
 	plan := planOf(c)
-	if plan == nil || info == nil {
+	if info == nil {
 		return func() {}
 	}
 	setting, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
@@ -87,14 +87,22 @@ func Reply(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo
 	// The attempt's channel and settled group may bring report instances.
 	// Their capture goes below this check, so a report gets what the client
 	// got. A Realtime session reports each response itself.
-	if format != types.RelayFormatOpenAIRealtime {
+	if plan != nil && format != types.RelayFormatOpenAIRealtime {
 		plan.capture(c, group, info.OriginModelName, channelType, setting.RequestPlugins)
 	}
-	if !plan.replies || !replyEndpoint(format, info.RelayMode, c.Request.URL.Path) {
-		return func() {}
+	// The channel's output limits are enforced without a plan: the limiter is
+	// a native target, not an instance. Only the listed groups get it, so the
+	// other groups of the channel keep the plain response path.
+	covered := replyEndpoint(format, info.RelayMode, c.Request.URL.Path)
+	var limits *limitEnforcer
+	if setting.EnforceOutputLimits && covered && slices.Contains(setting.EnforceOutputLimitGroups, group) {
+		limits = newLimitEnforcer(c, format, info)
 	}
-	instances := plan.scope(StageReply, group, info.OriginModelName, channelType, setting.RequestPlugins)
-	if len(instances) == 0 {
+	var instances []*request_plugin_setting.Instance
+	if plan != nil && plan.replies && covered {
+		instances = plan.scope(StageReply, group, info.OriginModelName, channelType, setting.RequestPlugins)
+	}
+	if limits == nil && len(instances) == 0 {
 		return func() {}
 	}
 	parent := c.Request.Context()
@@ -104,7 +112,7 @@ func Reply(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo
 		c:              c,
 		info:           info,
 		format:         format,
-		check:          newReplyCheck(ctx, plan, instances),
+		check:          newReplyCheck(ctx, plan, instances, limits),
 		parent:         parent,
 		cancel:         cancel,
 		recordAt:       -1,
@@ -121,6 +129,10 @@ func Reply(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo
 type replyTarget struct {
 	instance *request_plugin_setting.Instance
 	plugin   *jsplugin.LoadedPlugin
+	// native is the channel's output limiter, set in place of an instance:
+	// it holds back text and cuts the answer, but has no plugin to call, no
+	// steps and no record.
+	native *limitEnforcer
 	// skipped is set when the instance let the rest of the answer pass, or
 	// failed and its plugin is optional: the text passes it unchanged for the
 	// rest of the answer.
@@ -203,10 +215,17 @@ type replyCheck struct {
 	// parts numbers the Responses output parts by output and content index.
 	parts map[[2]int]int
 	stop  *replyStop
+	// trunc is the output limiter's cut of the answer, when it ended it.
+	trunc *replyTruncation
 }
 
-func newReplyCheck(ctx context.Context, plan *Plan, instances []*request_plugin_setting.Instance) *replyCheck {
+func newReplyCheck(ctx context.Context, plan *Plan, instances []*request_plugin_setting.Instance, limits *limitEnforcer) *replyCheck {
 	check := &replyCheck{ctx: ctx, outputs: map[int]*replyOutput{}, parts: map[[2]int]int{}}
+	// The limiter runs ahead of the instances, so they read the truncated
+	// answer. Without it the checks are exactly what they were.
+	if limits != nil {
+		check.targets = append(check.targets, &replyTarget{native: limits})
+	}
 	for _, instance := range instances {
 		check.targets = append(check.targets, &replyTarget{instance: instance, plugin: plan.plugins[instance.Plugin]})
 	}
@@ -248,6 +267,9 @@ func (r *replyCheck) add(output *replyOutput, text string) {
 // markUnchecked records every instance as unable to read the answer.
 func (r *replyCheck) markUnchecked() {
 	for _, target := range r.targets {
+		if target.instance == nil {
+			continue
+		}
 		if target.action == "" {
 			target.action, target.unchecked = "unchecked", true
 		}
@@ -278,6 +300,22 @@ func (r *replyCheck) run(batch []*replyOutput) bool {
 			members = append(members, i)
 		}
 		if len(outputs) == 0 {
+			continue
+		}
+		if target.native != nil {
+			if cut := target.native.check(outputs); cut != nil {
+				r.cutAnswer(position, outputs, batch, members, cut)
+				return false
+			}
+			for k, i := range members {
+				release := jsplugin.ReplyResult{Action: "continue", Hold: target.native.hold}
+				if batch[i].readonly {
+					release.Hold = 0
+				}
+				released, held, units, _ := releaseReply(outputs[k], release)
+				batch[i].held[position], inputs[i] = held, released
+				batch[i].offset[position] += units
+			}
 			continue
 		}
 		result, err := r.callTarget(target, outputs)
@@ -340,6 +378,25 @@ func (r *replyCheck) run(batch []*replyOutput) bool {
 		output.closed = output.closed || output.ended
 	}
 	return true
+}
+
+// cutAnswer ends the answer at the limiter's cut: the text the cut passes on
+// goes out with the answer's end, and nothing is read or held after it.
+func (r *replyCheck) cutAnswer(position int, outputs []jsplugin.ReplyOutput, batch []*replyOutput, members []int, cut *limitCut) {
+	r.trunc = &replyTruncation{reason: cut.reason, sequence: cut.sequence}
+	for k, i := range members {
+		batch[i].out += cut.released[outputs[k].Index]
+		batch[i].held[position] = ""
+	}
+	for _, index := range r.order {
+		output := r.outputs[index]
+		output.pending, output.fed = "", output.received
+		for p := range output.held {
+			output.held[p] = ""
+		}
+		output.ended, output.closed = true, true
+	}
+	logger.LogInfo(r.ctx, common.LogText("channel output limits: ended %s answer at the %s", r.targets[position].native.model, r.trunc.describe()))
 }
 
 // passed reports an answer every instance let pass: no hook is called for
@@ -464,6 +521,9 @@ func (r *replyCheck) steps() []Step {
 func (r *replyCheck) record() []relaycommon.RequestPluginRecord {
 	var record []relaycommon.RequestPluginRecord
 	for _, target := range r.targets {
+		if target.instance == nil {
+			continue
+		}
 		entry := relaycommon.RequestPluginRecord{Plugin: target.instance.Plugin, Name: pluginName(target.plugin.Meta), Stage: StageReply, Masked: target.masked, Unchecked: target.unchecked}
 		for _, finding := range target.findings {
 			index := slices.IndexFunc(entry.Findings, func(count relaycommon.RequestPluginCount) bool { return count.Category == finding.Category })
@@ -699,9 +759,48 @@ func (r *replyCheck) whole(format types.RelayFormat, body []byte) []byte {
 		}
 	}
 	if !r.run(batch) {
+		if r.trunc != nil {
+			// The cut answer ends cleanly: its text and the finish reason of
+			// the limit that hit it.
+			return truncFinishFields(fillFields(body, fields), format, r.trunc, fields)
+		}
 		return nil
 	}
 	return fillFields(body, fields)
+}
+
+// truncFinishFields sets the finish fields of a truncated whole answer to the
+// reason the limiter ended it, in the client's format.
+func truncFinishFields(body []byte, format types.RelayFormat, trunc *replyTruncation, fields []replyField) []byte {
+	set := func(path string, value any) {
+		if next, err := sjson.SetBytes(body, path, value); err == nil {
+			body = next
+		}
+	}
+	switch format {
+	case types.RelayFormatOpenAI:
+		for _, field := range fields {
+			set(strings.TrimSuffix(field.path, "message.content")+"finish_reason", trunc.reason)
+		}
+	case types.RelayFormatClaude:
+		reason, sequence := "max_tokens", ""
+		if trunc.reason == replyLimitStop {
+			reason, sequence = "stop_sequence", trunc.sequence
+		}
+		set("stop_reason", reason)
+		if sequence != "" {
+			set("stop_sequence", sequence)
+		}
+	case types.RelayFormatGemini:
+		finish := "MAX_TOKENS"
+		if trunc.reason == replyLimitStop {
+			finish = "STOP"
+		}
+		for _, field := range fields {
+			set(strings.SplitN(field.path, ".content.parts", 2)[0]+".finishReason", finish)
+		}
+	}
+	return body
 }
 
 // fillFields writes each output's released text into its fields. Text that
@@ -978,7 +1077,7 @@ func (w *replyWriter) stopError() *types.NewAPIError {
 
 func (w *replyWriter) targetPlugin(instance string) string {
 	for _, target := range w.check.targets {
-		if target.instance.ID == instance {
+		if target.instance != nil && target.instance.ID == instance {
 			return target.instance.Plugin
 		}
 	}
@@ -1099,7 +1198,7 @@ func (w *replyWriter) take(event *replyEvent, ends []*replyOutput, endAll bool) 
 		}
 	}
 	if len(batch) > 0 && !w.check.run(batch) {
-		w.stopStream()
+		w.stopOrTruncate()
 		return
 	}
 	if !passed && w.check.passed() {
@@ -1466,6 +1565,83 @@ func (w *replyWriter) deltaEvent(output *replyOutput, text string) []byte {
 	return []byte("data: " + string(encoded) + "\n\n")
 }
 
+// stopOrTruncate ends a stream the checks cut short: the limiter's cut ends
+// it cleanly, anything else is a stop and ends it with an error.
+func (w *replyWriter) stopOrTruncate() {
+	if w.check.trunc != nil {
+		w.truncateStream()
+		return
+	}
+	w.stopStream()
+}
+
+// truncateStream ends a stream the limiter cut: the released text the events
+// have not carried goes out, then the answer ends cleanly in the client's
+// format with the finish reason of the limit that hit. What the handler
+// writes after is dropped, and canceling the request context makes the
+// handler end and settle as for a client that went away.
+func (w *replyWriter) truncateStream() {
+	w.drain(true)
+	w.releaseOut()
+	w.stopped, w.queue, w.buffer = true, nil, nil
+	for _, event := range w.truncEvents() {
+		w.out(event)
+	}
+	w.ResponseWriter.Flush()
+	w.sync()
+	w.cancel()
+}
+
+// truncEvents are the events that end a truncated stream, in the client's
+// format: the finish of the limit that cut the answer, for every output of
+// it.
+func (w *replyWriter) truncEvents() [][]byte {
+	trunc := w.check.trunc
+	var events [][]byte
+	switch w.format {
+	case types.RelayFormatClaude:
+		for _, index := range w.check.order {
+			if output := w.check.outputs[index]; output.deltas {
+				events = append(events, sseEvent("content_block_stop", gin.H{"type": "content_block_stop", "index": output.index}))
+			}
+		}
+		delta := gin.H{"stop_reason": "max_tokens"}
+		if trunc.reason == replyLimitStop {
+			delta = gin.H{"stop_reason": "stop_sequence", "stop_sequence": trunc.sequence}
+		}
+		events = append(events,
+			sseEvent("message_delta", gin.H{"type": "message_delta", "delta": delta, "usage": gin.H{}}),
+			sseEvent("message_stop", gin.H{"type": "message_stop"}))
+	case types.RelayFormatGemini:
+		finish := "MAX_TOKENS"
+		if trunc.reason == replyLimitStop {
+			finish = "STOP"
+		}
+		for _, index := range w.check.order {
+			output := w.check.outputs[index]
+			data := gin.H{"candidates": []gin.H{{"index": output.index, "content": gin.H{"role": "model", "parts": []gin.H{{"text": ""}}}, "finishReason": finish}}}
+			encoded, _ := common.Marshal(data)
+			events = append(events, []byte("data: "+string(encoded)+"\n\n"))
+		}
+	default:
+		for _, index := range w.check.order {
+			output := w.check.outputs[index]
+			data := gin.H{"id": w.chunk.Get("id").Value(), "object": "chat.completion.chunk", "created": w.chunk.Get("created").Value(), "model": w.chunk.Get("model").Value(),
+				"choices": []gin.H{{"index": output.index, "delta": gin.H{}, "finish_reason": trunc.reason}}}
+			encoded, _ := common.Marshal(data)
+			events = append(events, []byte("data: "+string(encoded)+"\n\n"))
+		}
+		events = append(events, []byte("data: [DONE]\n\n"))
+	}
+	return events
+}
+
+// sseEvent is one named event of a stream.
+func sseEvent(name string, data gin.H) []byte {
+	encoded, _ := common.Marshal(data)
+	return []byte("event: " + name + "\ndata: " + string(encoded) + "\n\n")
+}
+
 // stopStream ends a stopped stream: an error event in the client's format, as
 // mid-stream errors are written, and then nothing more. Canceling the request
 // context makes the handler end and settle as for a client that went away
@@ -1514,7 +1690,7 @@ func (w *replyWriter) endStream() {
 		}
 	}
 	if len(batch) > 0 && !w.check.run(batch) {
-		w.stopStream()
+		w.stopOrTruncate()
 		return
 	}
 	w.drain(true)

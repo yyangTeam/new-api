@@ -178,6 +178,38 @@ describe('transformChannelToFormDefaults', () => {
     expect(result.force_format).toBe(false)
   })
 
+  test('parses enforce output limit settings from setting field', () => {
+    const channel = makeChannel({
+      setting: JSON.stringify({
+        enforce_output_limits: true,
+        enforce_output_limit_groups: ['default', 'vip'],
+      }),
+    })
+    const result = transformChannelToFormDefaults(channel)
+
+    expect(result.enforce_output_limits).toBe(true)
+    expect(result.enforce_output_limit_groups).toEqual(['default', 'vip'])
+  })
+
+  test('defaults enforce output limit settings to off', () => {
+    const result = transformChannelToFormDefaults(makeChannel())
+
+    expect(result.enforce_output_limits).toBe(false)
+    expect(result.enforce_output_limit_groups).toEqual([])
+  })
+
+  test('drops non-string entries from enforce output limit groups', () => {
+    const channel = makeChannel({
+      setting: JSON.stringify({
+        enforce_output_limits: true,
+        enforce_output_limit_groups: ['default', 5, null],
+      }),
+    })
+    const result = transformChannelToFormDefaults(channel)
+
+    expect(result.enforce_output_limit_groups).toEqual(['default'])
+  })
+
   test('parses type-specific settings from settings field', () => {
     const channel = makeChannel({
       type: 41,
@@ -324,6 +356,57 @@ describe('transformFormDataToCreatePayload', () => {
     const setting = JSON.parse(result.channel.setting!)
     expect(setting.force_format).toBe(true)
     expect(setting.thinking_to_content).toBe(true)
+  })
+
+  test('builds setting JSON with enforce output limits and groups', () => {
+    const formData = {
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      name: 'Test',
+      key: 'sk-key',
+      models: 'gpt-4',
+      group: ['default'],
+      enforce_output_limits: true,
+      enforce_output_limit_groups: ['default', 'vip'],
+      status: 1,
+    }
+    const result = transformFormDataToCreatePayload(formData)
+    const setting = JSON.parse(result.channel.setting!)
+    expect(setting.enforce_output_limits).toBe(true)
+    expect(setting.enforce_output_limit_groups).toEqual(['default', 'vip'])
+  })
+
+  test('omits enforce output limits from setting JSON when off', () => {
+    const formData = {
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      name: 'Test',
+      key: 'sk-key',
+      models: 'gpt-4',
+      group: ['default'],
+      enforce_output_limits: false,
+      enforce_output_limit_groups: ['default'],
+      status: 1,
+    }
+    const result = transformFormDataToCreatePayload(formData)
+    const setting = JSON.parse(result.channel.setting!)
+    expect(setting.enforce_output_limits).toBeUndefined()
+    expect(setting.enforce_output_limit_groups).toBeUndefined()
+  })
+
+  test('omits enforce output limit groups when the list is empty', () => {
+    const formData = {
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      name: 'Test',
+      key: 'sk-key',
+      models: 'gpt-4',
+      group: ['default'],
+      enforce_output_limits: true,
+      enforce_output_limit_groups: [],
+      status: 1,
+    }
+    const result = transformFormDataToCreatePayload(formData)
+    const setting = JSON.parse(result.channel.setting!)
+    expect(setting.enforce_output_limits).toBe(true)
+    expect(setting.enforce_output_limit_groups).toBeUndefined()
   })
 })
 

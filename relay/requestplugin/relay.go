@@ -720,7 +720,7 @@ func dryRunReply(ctx context.Context, plan *Plan, call Call, text string, result
 	if len(instances) == 0 || answer == nil {
 		return reply
 	}
-	check := newReplyCheck(ctx, plan, instances)
+	check := newReplyCheck(ctx, plan, instances, nil)
 	check.call = call
 	check.whole(format, answer)
 	result.Steps = append(result.Steps, check.steps()...)

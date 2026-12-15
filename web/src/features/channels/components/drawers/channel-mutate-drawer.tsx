@@ -2158,6 +2158,63 @@ export function ChannelMutateDrawer({
     />
   )
 
+  // The limit groups only matter while the switch is on, so the selection
+  // shows below it and the empty default stays off.
+  const enforceOutputLimitFields = (
+    <>
+      <FormField
+        control={form.control}
+        name='enforce_output_limits'
+        render={({ field }) => (
+          <FormItem className='flex items-center justify-between px-4 py-3'>
+            <div className='space-y-0.5'>
+              <FormLabel>{t('Enforce output limits')}</FormLabel>
+              <FormDescription>
+                {t(
+                  'Cut answers at the client stop sequences and completion token limit, for upstreams that drop them'
+                )}
+              </FormDescription>
+            </div>
+            <FormControl>
+              <Switch
+                disabled={sensitiveLocked}
+                checked={field.value === true}
+                onCheckedChange={field.onChange}
+              />
+            </FormControl>
+          </FormItem>
+        )}
+      />
+      {formValues.enforce_output_limits === true && (
+        <FormField
+          control={form.control}
+          name='enforce_output_limit_groups'
+          render={({ field }) => (
+            <FormItem className='px-4 pb-2'>
+              <div className='space-y-0.5'>
+                <FormLabel>{t('Enforce limit groups')}</FormLabel>
+                <FormDescription>
+                  {t(
+                    'Only requests from the selected groups get the cut; an empty list keeps it off'
+                  )}
+                </FormDescription>
+              </div>
+              <FormControl>
+                <MultiSelect
+                  options={groupOptions}
+                  selected={field.value || []}
+                  onChange={field.onChange}
+                  placeholder={t('Select the groups whose requests get the cut')}
+                />
+              </FormControl>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
+      )}
+    </>
+  )
+
   const notesFields = (
     <div
       role='group'
@@ -5047,6 +5104,7 @@ export function ChannelMutateDrawer({
                 />
                 {formatFields}
                 {ollamaOpenAIChatFields}
+                {enforceOutputLimitFields}
                 {thinkingFields}
                 {passthroughFields}
                 {systemPromptFields}
