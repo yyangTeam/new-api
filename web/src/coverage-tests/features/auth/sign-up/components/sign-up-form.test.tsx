@@ -91,7 +91,7 @@ describe('SignUpForm', () => {
     })
 
     expect(
-      screen.getByPlaceholderText('Enter password (8-20 characters)')
+      screen.getByPlaceholderText('Enter password (8–128 characters)')
     ).toBeInTheDocument()
   })
 

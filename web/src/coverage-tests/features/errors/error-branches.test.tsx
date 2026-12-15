@@ -15,29 +15,34 @@ describe('Error pages - additional branch coverage', () => {
   describe('GeneralError', () => {
     test('handles null error gracefully', () => {
       render(<GeneralError error={null} />)
-      expect(screen.getByText('500')).toBeInTheDocument()
+      expect(screen.getByText("Oops! Something went wrong :')")).toBeInTheDocument()
+      expect(screen.queryByText('500')).not.toBeInTheDocument()
     })
 
     test('handles undefined response in error object', () => {
       const error = { response: null }
       render(<GeneralError error={error} />)
-      expect(screen.getByText('500')).toBeInTheDocument()
+      expect(screen.getByText("Oops! Something went wrong :')")).toBeInTheDocument()
+      expect(screen.queryByText('500')).not.toBeInTheDocument()
     })
 
     test('handles non-number status in response', () => {
       const error = { response: { status: 'bad' } }
       render(<GeneralError error={error} />)
-      expect(screen.getByText('500')).toBeInTheDocument()
+      expect(screen.getByText("Oops! Something went wrong :')")).toBeInTheDocument()
+      expect(screen.queryByText('500')).not.toBeInTheDocument()
     })
 
     test('handles error that is not an object', () => {
       render(<GeneralError error='string error' />)
-      expect(screen.getByText('500')).toBeInTheDocument()
+      expect(screen.getByText("Oops! Something went wrong :')")).toBeInTheDocument()
+      expect(screen.queryByText('500')).not.toBeInTheDocument()
     })
 
     test('handles error as number', () => {
       render(<GeneralError error={42} />)
-      expect(screen.getByText('500')).toBeInTheDocument()
+      expect(screen.getByText("Oops! Something went wrong :')")).toBeInTheDocument()
+      expect(screen.queryByText('500')).not.toBeInTheDocument()
     })
 
     test('shows 429 status code for rate limited error', () => {

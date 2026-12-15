@@ -88,7 +88,7 @@ export function ApiKeysBatchEditDialog<TData>({
 
   const { data: modelsData } = useQuery({
     queryKey: ['user-models'],
-    queryFn: getUserModels,
+    queryFn: () => getUserModels(),
     staleTime: 5 * 60 * 1000,
   })
 

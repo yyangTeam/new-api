@@ -924,7 +924,10 @@ func TestRespondTaskError(t *testing.T) {
 		orig := &taskdto.TaskError{StatusCode: http.StatusTooManyRequests, Message: "orig", Code: "x"}
 		respondTaskError(c, orig)
 		assert.Equal(t, http.StatusTooManyRequests, w.Code)
-		assert.Contains(t, orig.Message, "at capacity")
+		// The rewrite lands in the response body; the original error is not mutated.
+		assert.Contains(t, w.Body.String(), "at capacity")
+		assert.NotContains(t, w.Body.String(), "orig")
+		assert.Equal(t, "orig", orig.Message)
 	})
 }
 

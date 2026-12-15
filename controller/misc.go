@@ -25,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sync/semaphore"
 )
 
 func TestStatus(c *gin.Context) {
@@ -225,74 +226,113 @@ func GetHomePageContent(c *gin.Context) {
 	serveRevalidatedJSON(c, homePageContent)
 }
 
+const maxAccountEmails = 32
+
+var accountEmailSlots = semaphore.NewWeighted(maxAccountEmails)
+
+// WaitForAccountEmails drains accepted work after HTTP shutdown, before the DB closes.
+func WaitForAccountEmails(ctx context.Context) error {
+	if err := accountEmailSlots.Acquire(ctx, maxAccountEmails); err != nil {
+		return err
+	}
+	accountEmailSlots.Release(maxAccountEmails)
+	return nil
+}
+
+// Keep both the account lookup and provider latency out of the HTTP response.
+// Never pass a pooled Gin context or the original request to the worker.
+func dispatchAccountEmail(c *gin.Context, email string, deliver func(email, lang, requestID string)) {
+	lang, requestID := i18n.StatedLang(c), c.GetString(common.RequestIdKey)
+	if !accountEmailSlots.TryAcquire(1) {
+		common.ApiErrorStatus(c, http.StatusServiceUnavailable, common.NewMessage("Please try again later."))
+		return
+	}
+	go func() {
+		defer accountEmailSlots.Release(1)
+		defer func() {
+			if recover() != nil {
+				common.SysError(common.LogText("Account email worker panicked (request %s)", requestID))
+			}
+		}()
+		deliver(email, lang, requestID)
+	}()
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": ""})
+}
+
 func SendEmailVerification(c *gin.Context) {
+	requireEmail, err := passwordRegistrationPolicy()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !requireEmail {
+		common.ApiErrorT(c, "Email verification for registration is disabled")
+		return
+	}
 	email, err := service.ValidateAccountEmail(c.Query("email"))
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		return
 	}
+	dispatchAccountEmail(c, email, deliverRegistrationEmail)
+}
 
-	if model.IsEmailAlreadyTaken(email) {
-		common.ApiErrorT(c, "Email address is already in use")
+func deliverRegistrationEmail(email, lang, requestID string) {
+	// A taken address is indistinguishable from an unregistered one in both
+	// the response and the logs, so this endpoint cannot enumerate accounts.
+	count, err := model.CountUsersByEmail(email)
+	if err != nil {
+		common.SysError(common.LogText("Registration email lookup failed (request %s)", requestID))
 		return
 	}
-	code := common.GenerateVerificationCode(6)
-	common.RegisterVerificationCodeWithKey(email, code, common.EmailVerificationPurpose)
-	// The address may not belong to an account yet, so the mail follows the
-	// request language.
+	if count > 0 {
+		return
+	}
+	// Registration may have closed while the lookup was in flight.
+	if requireEmail, err := passwordRegistrationPolicy(); err != nil || !requireEmail {
+		return
+	}
+	common.OptionMapRWMutex.RLock()
 	systemName := map[string]any{"SystemName": common.SystemName}
-	subject := i18n.T(c, i18n.MsgEmailVerificationSubject, systemName)
+	common.OptionMapRWMutex.RUnlock()
+	code := common.GenerateVerificationCode(6)
+	subject := i18n.Translate(lang, i18n.MsgEmailVerificationSubject, systemName)
 	content := fmt.Sprintf(
 		`<p style="margin:0 0 24px;font-size:16px;color:#1e293b;">%s</p>`+
 			`<table width="100%%" cellpadding="0" cellspacing="0" role="presentation"><tr><td align="center" style="padding:20px 0 28px;">`+
 			`<div style="display:inline-block;background:linear-gradient(135deg,#f0f0ff,#f5f3ff);border:2px solid #e0e7ff;border-radius:12px;padding:18px 40px;font-size:18px;font-weight:700;color:#4f46e5;">%s</div>`+
 			`</td></tr></table>`+
 			`<p style="margin:0;color:#94a3b8;font-size:13px;">%s</p>`,
-		i18n.T(c, i18n.MsgEmailVerificationGreeting, systemName),
-		i18n.T(c, i18n.MsgEmailVerificationCode, map[string]any{"Code": code}),
-		i18n.T(c, i18n.MsgEmailVerificationValidity, map[string]any{"Minutes": common.VerificationValidMinutes}))
-	err = service.SendEmailWithContext(c.Request.Context(), i18n.StatedLang(c), subject, email, content)
-	if err != nil {
-		common.ApiError(c, err)
-		return
+		i18n.Translate(lang, i18n.MsgEmailVerificationGreeting, systemName),
+		i18n.Translate(lang, i18n.MsgEmailVerificationCode, map[string]any{"Code": code}),
+		i18n.Translate(lang, i18n.MsgEmailVerificationValidity, map[string]any{"Minutes": common.VerificationValidMinutes}))
+	common.RegisterVerificationCodeWithKey(email, code, common.EmailVerificationPurpose)
+	if err := service.SendEmail(lang, subject, email, content); err != nil {
+		// A later delivery may already have replaced this code.
+		common.ConsumeCodeWithKey(email, code, common.EmailVerificationPurpose)
+		common.SysError(common.LogText("Registration email delivery failed (request %s, error %T)", requestID, err))
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
-	return
 }
 
-// Bound the asynchronous work even if the configured mail provider stalls.
-var passwordResetEmailSlots = make(chan struct{}, 16)
-
 func SendPasswordResetEmail(c *gin.Context) {
+	if !requirePasswordLogin(c) {
+		return
+	}
 	c.Header("Cache-Control", "no-store")
 	email := model.NormalizeEmail(c.Query("email"))
 	if err := common.Validate.Var(email, "required,email"); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	// Do not put account lookup or SMTP latency on the response path. Admission
-	// and the response are independent of whether this address has an account.
-	select {
-	case passwordResetEmailSlots <- struct{}{}:
-		ctx := context.WithoutCancel(c.Request.Context())
-		lang := i18n.StatedLang(c)
-		go func() {
-			defer func() { <-passwordResetEmailSlots }()
-			deliverPasswordResetEmail(ctx, email, lang)
-		}()
-	default:
-		logger.LogWarn(c.Request.Context(), common.LogText("password reset email delivery capacity exhausted"))
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
+	// Admission and the response are independent of whether this address has
+	// an account; a lookup or provider stall never reaches the HTTP path.
+	dispatchAccountEmail(c, email, deliverPasswordResetEmail)
 }
 
-func deliverPasswordResetEmail(ctx context.Context, email, fallbackLang string) {
+func deliverPasswordResetEmail(email, fallbackLang, requestID string) {
+	// The worker owns its context: the request is complete by the time
+	// delivery runs, so the bounded delivery deadline is the only clock.
+	ctx := context.Background()
 	// The configured address is the sole origin; never derive a reset link
 	// from the incoming Host or forwarded headers.
 	base, err := url.Parse(system_setting.ServerAddress)
@@ -304,7 +344,7 @@ func deliverPasswordResetEmail(ctx context.Context, email, fallbackLang string) 
 	token, user, err := model.CreatePasswordResetFlow(email, time.Now().Add(time.Duration(minutes)*time.Minute))
 	if err != nil {
 		if !errors.Is(err, model.ErrEmailNotFound) && !errors.Is(err, model.ErrEmailAmbiguous) && !errors.Is(err, model.ErrAuthFlowInvalid) {
-			logger.LogError(ctx, common.LogText("failed to create password reset flow"))
+			logger.LogError(ctx, common.LogText("failed to create password reset flow (request %s)", requestID))
 		}
 		return
 	}
@@ -342,6 +382,9 @@ type PasswordResetRequest struct {
 }
 
 func ResetPassword(c *gin.Context) {
+	if !requirePasswordLogin(c) {
+		return
+	}
 	c.Header("Cache-Control", "no-store")
 	var req PasswordResetRequest
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {

@@ -75,7 +75,7 @@ const (
 // of the configured API base so intranet mirrors keep working.
 func trustedReleaseHosts() map[string]bool {
 	hosts := map[string]bool{
-		"github.com":                  true,
+		"github.com":                    true,
 		"objects.githubusercontent.com": true,
 	}
 	if base := strings.TrimSpace(common.UpdateCheckApiBase); base != "" {
@@ -266,7 +266,7 @@ func RollbackToVersion(c *gin.Context) {
 		return
 	}
 	if version == common.Version {
-		common.ApiErrorMsg(c, "Already running version " + version)
+		common.ApiErrorMsg(c, "Already running version "+version)
 		return
 	}
 

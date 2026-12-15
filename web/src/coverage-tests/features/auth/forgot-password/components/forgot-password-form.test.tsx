@@ -129,7 +129,7 @@ describe('ForgotPasswordForm', () => {
     })
     await waitFor(() => {
       expect(toast.success).toHaveBeenCalledWith(
-        'Reset email sent, please check your inbox'
+        'If this email is registered, we will send a password reset link.'
       )
     })
   })

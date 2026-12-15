@@ -1,3 +1,5 @@
+import { useAuthStore } from '@/stores/auth-store'
+
 import {
   loadConfig,
   saveConfig,
@@ -26,8 +28,23 @@ vi.mock('@/features/playground/constants', async (importOriginal) => {
   }
 })
 
+// Playground storage is scoped per signed-in account (`<key>:<userId>`);
+// legacy unscoped keys are wiped on every access.
+const USER_ID = 1
+const userKey = (base: string) => `${base}:${USER_ID}`
+
 beforeEach(() => {
   localStorage.clear()
+  useAuthStore.getState().auth.reset()
+  useAuthStore.getState().auth.setUser({
+    id: USER_ID,
+    username: 'tester',
+    role: 1,
+  })
+})
+
+afterEach(() => {
+  useAuthStore.getState().auth.reset()
 })
 
 describe('loadConfig', () => {
@@ -38,7 +55,7 @@ describe('loadConfig', () => {
   test('loads stored config with envelope format', () => {
     const config = { model: 'gpt-4', temperature: 0.5 }
     localStorage.setItem(
-      'playground_config',
+      userKey('playground_config'),
       JSON.stringify({ version: 1, data: config })
     )
     const result = loadConfig()
@@ -47,13 +64,13 @@ describe('loadConfig', () => {
   })
 
   test('returns empty object for invalid JSON', () => {
-    localStorage.setItem('playground_config', 'not-json')
+    localStorage.setItem(userKey('playground_config'), 'not-json')
     expect(loadConfig()).toEqual({})
   })
 
   test('handles config without envelope wrapper', () => {
     const config = { model: 'gpt-3.5', stream: true }
-    localStorage.setItem('playground_config', JSON.stringify(config))
+    localStorage.setItem(userKey('playground_config'), JSON.stringify(config))
     const result = loadConfig()
     expect(result.model).toBe('gpt-3.5')
     expect(result.stream).toBe(true)
@@ -63,7 +80,7 @@ describe('loadConfig', () => {
 describe('saveConfig', () => {
   test('saves config to localStorage with envelope format', () => {
     saveConfig({ model: 'gpt-4', temperature: 0.8 })
-    const stored = JSON.parse(localStorage.getItem('playground_config')!)
+    const stored = JSON.parse(localStorage.getItem(userKey('playground_config'))!)
     expect(stored.version).toBe(1)
     expect(stored.data.model).toBe('gpt-4')
     expect(stored.data.temperature).toBe(0.8)
@@ -71,14 +88,14 @@ describe('saveConfig', () => {
 
   test('saves partial config', () => {
     saveConfig({ model: 'claude-3' })
-    const stored = JSON.parse(localStorage.getItem('playground_config')!)
+    const stored = JSON.parse(localStorage.getItem(userKey('playground_config'))!)
     expect(stored.data.model).toBe('claude-3')
   })
 
   test('overwrites existing config', () => {
     saveConfig({ model: 'gpt-4' })
     saveConfig({ model: 'gpt-3.5' })
-    const stored = JSON.parse(localStorage.getItem('playground_config')!)
+    const stored = JSON.parse(localStorage.getItem(userKey('playground_config'))!)
     expect(stored.data.model).toBe('gpt-3.5')
   })
 })
@@ -91,7 +108,7 @@ describe('loadParameterEnabled', () => {
   test('loads stored parameter enabled state', () => {
     const params = { temperature: true, max_tokens: false }
     localStorage.setItem(
-      'playground_parameter_enabled',
+      userKey('playground_parameter_enabled'),
       JSON.stringify({ version: 1, data: params })
     )
     const result = loadParameterEnabled()
@@ -100,7 +117,7 @@ describe('loadParameterEnabled', () => {
   })
 
   test('returns empty object for invalid JSON', () => {
-    localStorage.setItem('playground_parameter_enabled', '{bad}')
+    localStorage.setItem(userKey('playground_parameter_enabled'), '{bad}')
     expect(loadParameterEnabled()).toEqual({})
   })
 })
@@ -109,7 +126,7 @@ describe('saveParameterEnabled', () => {
   test('saves parameter enabled state', () => {
     saveParameterEnabled({ temperature: false, seed: true })
     const stored = JSON.parse(
-      localStorage.getItem('playground_parameter_enabled')!
+      localStorage.getItem(userKey('playground_parameter_enabled'))!
     )
     expect(stored.version).toBe(1)
     expect(stored.data.temperature).toBe(false)
@@ -123,7 +140,7 @@ describe('loadMessages', () => {
   })
 
   test('returns null for invalid JSON', () => {
-    localStorage.setItem('playground_messages', 'bad-json')
+    localStorage.setItem(userKey('playground_messages'), 'bad-json')
     expect(loadMessages()).toBeNull()
   })
 
@@ -137,7 +154,7 @@ describe('loadMessages', () => {
       },
     ]
     localStorage.setItem(
-      'playground_messages',
+      userKey('playground_messages'),
       JSON.stringify({ version: 1, data: messages })
     )
     const result = loadMessages()
@@ -149,10 +166,10 @@ describe('loadMessages', () => {
 
   test('removes oversized stored messages', () => {
     const largeContent = 'x'.repeat(1024 * 1024 + 1)
-    localStorage.setItem('playground_messages', largeContent)
+    localStorage.setItem(userKey('playground_messages'), largeContent)
     const result = loadMessages()
     expect(result).toBeNull()
-    expect(localStorage.getItem('playground_messages')).toBeNull()
+    expect(localStorage.getItem(userKey('playground_messages'))).toBeNull()
   })
 })
 
@@ -166,7 +183,7 @@ describe('saveMessages', () => {
       },
     ]
     saveMessages(messages)
-    const stored = JSON.parse(localStorage.getItem('playground_messages')!)
+    const stored = JSON.parse(localStorage.getItem(userKey('playground_messages'))!)
     expect(stored.version).toBe(1)
     expect(stored.data.length).toBe(1)
     expect(stored.data[0].key).toBe('msg1')
@@ -179,23 +196,23 @@ describe('saveMessages', () => {
       versions: [{ id: `v${i}`, content: `Message ${i}` }],
     }))
     saveMessages(messages)
-    const stored = JSON.parse(localStorage.getItem('playground_messages')!)
+    const stored = JSON.parse(localStorage.getItem(userKey('playground_messages'))!)
     expect(stored.data.length).toBeLessThanOrEqual(100)
   })
 })
 
 describe('clearPlaygroundData', () => {
   test('removes all playground keys from localStorage', () => {
-    localStorage.setItem('playground_config', '{}')
-    localStorage.setItem('playground_parameter_enabled', '{}')
-    localStorage.setItem('playground_messages', '[]')
+    localStorage.setItem(userKey('playground_config'), '{}')
+    localStorage.setItem(userKey('playground_parameter_enabled'), '{}')
+    localStorage.setItem(userKey('playground_messages'), '[]')
     localStorage.setItem('other_key', 'kept')
 
     clearPlaygroundData()
 
-    expect(localStorage.getItem('playground_config')).toBeNull()
-    expect(localStorage.getItem('playground_parameter_enabled')).toBeNull()
-    expect(localStorage.getItem('playground_messages')).toBeNull()
+    expect(localStorage.getItem(userKey('playground_config'))).toBeNull()
+    expect(localStorage.getItem(userKey('playground_parameter_enabled'))).toBeNull()
+    expect(localStorage.getItem(userKey('playground_messages'))).toBeNull()
     expect(localStorage.getItem('other_key')).toBe('kept')
   })
 

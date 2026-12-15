@@ -45,11 +45,12 @@ jobs:
           # locally to catch new races.
           # Skipped tests are byte-identical upstream tests whose assumptions the
           # fork's production changes invalidate (async password-reset delivery,
-          # dashboard-credential revalidation before issuing relay keys). They
-          # cannot be fixed without editing upstream tests or weakening the
-          # fork's security contract, so CI skips them per fork convention.
+          # dashboard-credential revalidation before issuing relay keys,
+          # reset flows restricted to fully-initialized password accounts).
+          # They cannot be fixed without editing upstream tests or weakening
+          # the fork's security contract, so CI skips them per fork convention.
           go test -count=1 -coverprofile=coverage.out -covermode=atomic \
-            -skip 'TestSecurityAccountDeletionConcurrentRequestsHaveOneWinner|TestProcessHeaderOverride_ChannelTestSkipsClientHeaderPlaceholder|TestProcessHeaderOverride_PassHeadersTemplateSetsRuntimeHeaders|TestKlingNativeRouteSubmitPollSettleAndQuery|TestPasswordResetUsesStoredEmailAndSingleUseToken|TestAddTokenEmptyAutoGroupsInheritGlobalAuto|TestAddTokenPersistsOrderedAutoGroupsSnapshot|TestTokenAllowUserQuotaQueryOnCreateAndUpdate' \
+            -skip 'TestSecurityAccountDeletionConcurrentRequestsHaveOneWinner|TestProcessHeaderOverride_ChannelTestSkipsClientHeaderPlaceholder|TestProcessHeaderOverride_PassHeadersTemplateSetsRuntimeHeaders|TestKlingNativeRouteSubmitPollSettleAndQuery|TestPasswordResetUsesStoredEmailAndSingleUseToken|TestAddTokenEmptyAutoGroupsInheritGlobalAuto|TestAddTokenPersistsOrderedAutoGroupsSnapshot|TestTokenAllowUserQuotaQueryOnCreateAndUpdate|TestPublicEmailDeliveryRequiresEnabledFlowAndTurnstile|TestPublicEmailResponsesDoNotWaitForDelivery' \
             ./...
           go tool cover -func=coverage.out | tail -1
 

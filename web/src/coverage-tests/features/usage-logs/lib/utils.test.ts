@@ -60,14 +60,14 @@ describe('isTimingLogType', () => {
 describe('getLogTypeConfig', () => {
   test('returns config for type 2', () => {
     const config = getLogTypeConfig(2)
-    expect(config.value).toBe(2)
     expect(config.label).toBe('Consume')
+    expect(config.color).toBe('green')
   })
 
   test('returns first element for unknown type', () => {
     const config = getLogTypeConfig(99)
-    expect(config.value).toBe(0)
     expect(config.label).toBe('Unknown')
+    expect(config.color).toBe('default')
   })
 })
 

@@ -8,25 +8,83 @@ import (
 	"html"
 	"net"
 	"net/smtp"
-	"slices"
 	"strings"
 	"time"
 )
 
-func generateMessageID() (string, error) {
-	split := strings.Split(SMTPFrom, "@")
-	if len(split) < 2 {
+func generateMessageID(from string) (string, error) {
+	_, domain, ok := strings.Cut(from, "@")
+	if !ok {
 		return "", fmt.Errorf("invalid SMTP account")
 	}
-	domain := strings.Split(SMTPFrom, "@")[1]
 	return fmt.Sprintf("<%d.%s@%s>", time.Now().UnixNano(), GetRandomString(12), domain), nil
 }
 
-func shouldUseSMTPLoginAuth() bool {
-	if SMTPForceAuthLogin {
-		return true
+// A delivery must use the same server, TLS policy and credentials throughout,
+// even if the administrator edits the mail settings during the handshake.
+type smtpSettings struct {
+	server             string
+	port               int
+	from               string
+	username           string
+	password           string
+	implicitTLS        bool
+	startTLS           bool
+	insecureSkipVerify bool
+	forceLogin         bool
+}
+
+func smtpSettingsSnapshot() smtpSettings {
+	OptionMapRWMutex.RLock()
+	defer OptionMapRWMutex.RUnlock()
+	return smtpSettings{
+		server:             SMTPServer,
+		port:               SMTPPort,
+		from:               SMTPFrom,
+		username:           SMTPAccount,
+		password:           SMTPToken,
+		implicitTLS:        SMTPSSLEnabled || (SMTPPort == 465 && !SMTPStartTLSEnabled),
+		startTLS:           SMTPStartTLSEnabled,
+		insecureSkipVerify: SMTPInsecureSkipVerify,
+		forceLogin:         SMTPForceAuthLogin,
 	}
-	return isOutlookServer(SMTPAccount) || slices.Contains(EmailLoginAuthServerList, SMTPServer)
+}
+
+func (s smtpSettings) newClient(addr string) (*smtp.Client, error) {
+	// Bound the whole exchange, including the greeting, TLS handshake and DATA.
+	deadline := time.Now().Add(20 * time.Second)
+	dialer := net.Dialer{Deadline: deadline}
+	conn, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	config := &tls.Config{
+		ServerName:         s.server,
+		InsecureSkipVerify: s.insecureSkipVerify, // #nosec G402 -- admin-controlled SMTP compatibility option.
+	}
+	if s.implicitTLS {
+		conn = tls.Client(conn, config)
+	}
+	client, err := smtp.NewClient(conn, s.server)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if s.startTLS && !s.implicitTLS {
+		if supported, _ := client.Extension("STARTTLS"); !supported {
+			_ = client.Close()
+			return nil, fmt.Errorf("SMTP server does not support STARTTLS")
+		}
+		if err := client.StartTLS(config); err != nil {
+			_ = client.Close()
+			return nil, err
+		}
+	}
+	return client, nil
 }
 
 func getSMTPAuth() smtp.Auth {
@@ -204,10 +262,13 @@ func sendEmail(ctx context.Context, subject, receiver, content string, templated
 	default:
 		return NewMessage("Email sending method must be SMTP or Resend")
 	}
-	if SMTPFrom == "" { // for compatibility
-		SMTPFrom = SMTPAccount
+	// The fallback sender stays request-local: concurrent deliveries must not
+	// write the fallback back into the shared global settings.
+	from := SMTPFrom
+	if from == "" { // for compatibility
+		from = SMTPAccount
 	}
-	id, err2 := generateMessageID()
+	id, err2 := generateMessageID(from)
 	if err2 != nil {
 		return err2
 	}
@@ -224,7 +285,7 @@ func sendEmail(ctx context.Context, subject, receiver, content string, templated
 		"Date: %s\r\n"+
 		"Message-ID: %s\r\n"+
 		"Content-Type: text/html; charset=UTF-8\r\n\r\n%s\r\n",
-		receiver, SystemName, SMTPFrom, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
+		receiver, SystemName, from, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
 	auth := getSMTPAuth()
 	addr := fmt.Sprintf("%s:%d", SMTPServer, SMTPPort)
 	to := strings.Split(receiver, ";")
@@ -238,7 +299,7 @@ func sendEmail(ctx context.Context, subject, receiver, content string, templated
 			return err
 		}
 	}
-	if err = client.Mail(SMTPFrom); err != nil {
+	if err = client.Mail(from); err != nil {
 		return err
 	}
 	for _, receiver := range to {
